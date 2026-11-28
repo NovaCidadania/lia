@@ -57,6 +57,8 @@ class Localizador(nn.Module):
         self.norm = nn.LayerNorm(d)
         self.troca = nn.Embedding(c["ntok"], d)
         self.cabeca = nn.Sequential(nn.Linear(4 * d, 2 * d), nn.GELU(), nn.Linear(2 * d, 1))
+        if c.get("nulo"):   # E2b: classe "nenhuma troca resolve" (a resposta certa é abster-se), pontuada a partir do [CLS]
+            self.nulo = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, 1))
         self.apply(self._init)
 
     @staticmethod
@@ -74,7 +76,10 @@ class Localizador(nn.Module):
         h = self.norm(self.enc(x, src_key_padding_mask=pad))
         g = lambda p: torch.gather(h, 1, p[..., None].expand(-1, -1, h.shape[-1]))  # noqa: E731
         z = torch.cat([g(pos[..., 0]), g(pos[..., 1]), self.troca(toks[..., 0]), self.troca(toks[..., 1])], -1)
-        return self.cabeca(z).squeeze(-1).masked_fill(~mask, -1e9)
+        s = self.cabeca(z).squeeze(-1).masked_fill(~mask, -1e9)
+        if self.config.get("nulo"):            # posição 0 = "não sei"; candidatas deslocadas de +1
+            s = torch.cat([self.nulo(h[:, 0]), s], 1)
+        return s
 
     def n_parametros(self):
         return sum(p.numel() for p in self.parameters())

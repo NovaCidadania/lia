@@ -36,6 +36,10 @@ def _ex(src, nome, args, max_linhas=30000):
             n[0] += 1
             if n[0] > max_linhas:
                 raise _Passos()
+            # crescimento explosivo (ex.: mutante 'total *= total' num laço) estoura a RAM sem estourar o limite de linhas: barra por tamanho
+            for v in frame.f_locals.values():
+                if (type(v) is int and v.bit_length() > 4096) or (type(v) in (str, list) and len(v) > 20000):
+                    raise _Passos()
         return traco
     try:
         ns = {}
@@ -107,14 +111,21 @@ def _renomear(src, r):
     return src
 
 
-def _exemplo(r, fam, outras, ident):
+def _exemplo(r, fam, outras, ident, mutar=None):
+    """mutar=None: defeito = troca atômica (alvo = a troca inversa). mutar=f(bom, r): defeito FORA DO ESCOPO (nenhuma troca atômica o conserta,
+    verificado contra o oráculo); alvo = -1, ou seja, a resposta correta é abster-se."""
     nome = r.choice(NOMES)
     bom_f = _renomear(fam["src"], r).replace("{f}", nome)
     cb = candidatos(bom_f)
     if not cb:
         return None
-    c = r.choice(cb)
-    ruim_f = aplicar(bom_f, c)
+    if mutar:
+        c, ruim_f = None, mutar(bom_f, r)
+        if not ruim_f or ruim_f == bom_f:
+            return None
+    else:
+        c = r.choice(cb)
+        ruim_f = aplicar(bom_f, c)
     extra = ""
     if outras and r.random() < 0.4:
         o = r.choice(outras)
@@ -126,8 +137,8 @@ def _exemplo(r, fam, outras, ident):
     if len(ruim.encode()) > D.MAX_BYTES_CODIGO:
         return None
     cands = candidatos(ruim)
-    alvo = [i for i, k in enumerate(cands) if k["c0"] == c["c0"] + deslocamento and k["novo"] == c["antigo"]]
-    if len(alvo) != 1 or len(cands) > 60:
+    alvo = [-1] if mutar else [i for i, k in enumerate(cands) if k["c0"] == c["c0"] + deslocamento and k["novo"] == c["antigo"]]
+    if len(alvo) != 1 or len(cands) > 60 or (mutar and not cands):
         return None
     entradas, vistos = [], set()
     for _ in range(400):
@@ -146,6 +157,10 @@ def _exemplo(r, fam, outras, ident):
     ocu = rest[D.N_VISIVEIS - 1:D.N_VISIVEIS - 1 + D.N_OCULTOS]
     if not any(_ex(bom_f, nome, e) != _ex(ruim_f, nome, e) for e in ocu):
         return None
+    if mutar:   # nenhuma troca atômica pode reproduzir o comportamento correto nas suítes visível+oculta
+        for k in cands:
+            if all(_ex(aplicar(ruim, k), nome, e) == _ex(bom, nome, e) for e in vis + ocu):
+                return None
     got, exp = D._repr_res(_ex(ruim_f, nome, sint)), D._repr_res(_ex(bom_f, nome, sint))
     pedido = r.choice(D.FRASES_EDITAR).format(f=nome, d=fam["d"], a=D._repr_args(sint), got=got, exp=exp)
     if len(pedido.encode()) + len(ruim.encode()) > MAX_TOTAL:

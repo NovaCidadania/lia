@@ -16,7 +16,8 @@ def pontuar(modelo, ex):
         return None
     ids, lens, pos, toks, mask, _ = T.lote([(c, 0)], modelo.config.get("pad", M.PAD))
     modelo.eval()
-    return modelo(ids, lens, pos, toks, mask)[0].tolist()
+    s = modelo(ids, lens, pos, toks, mask)[0].tolist()
+    return s[1:] if modelo.config.get("nulo") else s      # só as candidatas (a classe 'não sei' é tratada em repair_calibracao)
 
 
 def ordem_modelo(modelo, ex):

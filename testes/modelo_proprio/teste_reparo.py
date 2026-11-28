@@ -225,8 +225,46 @@ def teste_cli():
         checar(p.returncode != 0 and "não confere" in (p.stderr + p.stdout), "dataset adulterado é recusado (hash do manifesto)")
 
 
+def teste_e2():
+    from lia_neural import repair_oos as O, repair_calibracao as CB
+    from lia_neural.familias import FAMILIAS
+    from lia_neural.familias2 import FAMILIAS2
+    ex = O.gerar_particao("t", 30, 5, O.CAL, 0.5)
+    checar(ex == O.gerar_particao("t", 30, 5, O.CAL, 0.5), "E2: geração determinística (cal com fora do escopo)")
+    fora = [e for e in ex if e["fora_do_escopo"]]
+    checar(fora and all(e["alvo"] == -1 for e in fora), "E2: fora do escopo tem alvo -1")
+    ok = True
+    for e in fora:   # nenhuma troca atômica reproduz o comportamento correto nas suítes
+        for c in e["candidatos"]:
+            nv = RD.aplicar(e["codigo"], c)
+            if all(RD._ex(nv, e["funcao"], x) == RD._ex(e["correto"], e["funcao"], x) for x in e["visivel"] + e["oculto"]):
+                ok = False
+    checar(ok, "E2: fora do escopo não é consertável por uma troca (oráculo)")
+    checar(not ({f["id"] for f in O.CAL} & {f["id"] for f in O.CEGO}) and not ({f["id"] for f in O.CAL + O.CEGO} & set(RD._por_id())),
+           "E2: famílias cal/cego disjuntas entre si e do E1")
+    checar(O.equivalentes(O.CAL + O.CEGO, FAMILIAS + FAMILIAS2) == [], "E2: nenhuma família cal/cego equivale semanticamente a uma do E1")
+    checar(RD._ex("def f(n):\n    t = 2\n    for i in range(n):\n        t *= t\n    return t\n", "f", (40,)) == ("erro", "Tempo"),
+           "E2: mutante com crescimento explosivo é barrado (sem estourar a RAM)")
+    torch.manual_seed(0)
+    m = M.Localizador(dict(TINY, nulo=True))
+    it = T.preparar(ex, 640, None, nulo=True)
+    checar(len(it) == len(ex) and all((a == 0) == (e["alvo"] == -1) for (_, a), e in zip(it, ex)), "E2: classe nula = alvo 0, candidatas deslocadas")
+    ids, lens, pos, toks, mask, alvo = T.lote(it[:4], M.PAD)
+    checar(m(ids, lens, pos, toks, mask).shape[1] == pos.shape[1] + 1, "E2: modelo com classe nula pontua C+1 saídas")
+    checar(len(T.preparar(ex, 640)) == len(ex) - len(fora), "E2: sem classe nula, fora do escopo é ignorado no treino")
+    checar(len(A.pontuar(m, ex[0])) == len(ex[0]["candidatos"]), "E2: pontuar devolve só as candidatas")
+    rs = CB.coletar(m, ex, log=lambda *_: None)
+    rel = CB.analisar(rs, rs)
+    checar(set(rel["decisoes"]) == set(CB.DECISOES) and "politica_escolhida_na_cal" in rel, "E2: análise produz as três decisões e a política")
+    checar(abs(CB.wilson_inf(95, 100) - 0.888) < 0.01 and CB.wilson_inf(0, 0) == 0.0, "E2: limite inferior de Wilson")
+    ps = [(0.9, True, False, "a", 0), (0.8, False, False, "a", 1), (0.1, True, False, "b", 2)]
+    c = CB.curva(ps, 4)
+    checar([round(x[1], 2) for x in c] == [0.25, 0.5, 0.75] and c[0][2] == 1.0 and c[1][2] == 0.5, "E2: curva risco-cobertura")
+    checar(CB.escolher_limiar(ps, 4, minimo=1) is None, "E2: sem limiar que garanta a meta, o sistema se abstém (não força)")
+
+
 if __name__ == "__main__":
-    for f in (teste_candidatos, teste_dados, teste_modelo_e_checkpoint, teste_treino_e_retomada, teste_inferencia_e_adaptador, teste_avaliacao, teste_bpe, teste_cli):
+    for f in (teste_candidatos, teste_dados, teste_modelo_e_checkpoint, teste_treino_e_retomada, teste_inferencia_e_adaptador, teste_avaliacao, teste_bpe, teste_cli, teste_e2):
         print("== " + f.__name__)
         f()
     print("\n%d testes, %d falhas" % (total, falhas))

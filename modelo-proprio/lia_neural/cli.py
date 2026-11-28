@@ -33,6 +33,11 @@ def carregar_dados(d):
     return ds, man
 
 
+def RD_hash(v):
+    from . import repair_dados as RD
+    return RD.hash_exemplos(v)
+
+
 def carregar_dados_reparo(d):
     from . import repair_dados as RD
     man = json.load(open(os.path.join(d, "manifesto.json")))
@@ -65,6 +70,12 @@ def main(argv=None):
     e.add_argument("--particao", default="teste", choices=["dev", "teste"]); e.add_argument("--n", type=int, default=10); e.add_argument("--saida", required=True)
     rd = sub.add_parser("reparo-dados"); rd.add_argument("--saida", required=True); rd.add_argument("--semente", type=int, default=1)
     rd.add_argument("--n-treino", type=int, default=8000); rd.add_argument("--n-dev", type=int, default=400); rd.add_argument("--n-teste", type=int, default=900)
+    re2 = sub.add_parser("reparo-dados-e2"); re2.add_argument("--saida", required=True); re2.add_argument("--semente", type=int, default=1)
+    re2.add_argument("--base", required=True, help="diretório do dataset E1 (treino/dev/teste) para checar vazamento")
+    rc = sub.add_parser("reparo-calibrar", help="E2: calibração na partição 'cal', relatório na 'cego'")
+    rc.add_argument("--dados-e2", required=True); rc.add_argument("--modelo", action="append", default=[], help="nome=caminho.pt (repetível)")
+    rc.add_argument("--aleatorio-como", help="nome de um --modelo: avalia também pesos aleatórios com a mesma config/tokenizador")
+    rc.add_argument("--saida", required=True); rc.add_argument("--threads", type=int)
     rt = sub.add_parser("reparo-treinar"); rt.add_argument("--dados", required=True); rt.add_argument("--saida", required=True)
     rt.add_argument("--semente", type=int, default=1); rt.add_argument("--passos", type=int, default=4000); rt.add_argument("--lote", type=int, default=16)
     rt.add_argument("--lr", type=float, default=1e-3); rt.add_argument("--max-segundos", type=float); rt.add_argument("--max-memoria-mb", type=int)
@@ -72,6 +83,7 @@ def main(argv=None):
     rt.add_argument("--d", type=int); rt.add_argument("--camadas", type=int); rt.add_argument("--cabecas", type=int); rt.add_argument("--dropout", type=float)
     rt.add_argument("--tokenizador", default="bytes", choices=["bytes", "bpe"]); rt.add_argument("--merges", type=int, default=1500)
     rt.add_argument("--contexto", type=int); rt.add_argument("--avaliar-cada", type=int, default=250); rt.add_argument("--paciencia", type=int, default=8)
+    rt.add_argument("--nulo", action="store_true", help="E2b: classe 'nenhuma troca resolve'"); rt.add_argument("--oos", help="dataset E2: junta treino_oos/dev_oos ao treino/dev")
     ra = sub.add_parser("reparo-avaliar"); ra.add_argument("--dados", required=True); ra.add_argument("--checkpoint", required=True)
     ra.add_argument("--particao", default="dev", choices=["dev", "teste"]); ra.add_argument("--n", type=int); ra.add_argument("--saida", required=True)
     ra.add_argument("--threads", type=int)
@@ -95,6 +107,21 @@ def main(argv=None):
         _grava_dados(r.saida, ds, man)
         print(json.dumps({k: {"n": v["n"], "hash": v["hash"]} for k, v in man["particoes"].items()})); print("hash_conjunto", man["hash_conjunto"])
         return 0
+    if r.cmd == "reparo-dados-e2":     # executa mutantes sintéticos: teto de memória para nunca derrubar a máquina
+        resource.setrlimit(resource.RLIMIT_AS, (6 << 30, 6 << 30))
+    if r.cmd == "reparo-dados-e2":
+        from . import repair_oos as OO, repair_dados as RD
+        ds, man = OO.gerar(r.semente)
+        base, _ = carregar_dados_reparo(r.base)
+        erros = OO.sem_vazamento_e2(base, ds)
+        from .familias import FAMILIAS; from .familias2 import FAMILIAS2
+        eq = OO.equivalentes(OO.CAL + OO.CEGO, FAMILIAS + FAMILIAS2 + RD.COMP)
+        if erros or eq:
+            raise SystemExit("vazamento: %s %s" % (erros, eq))
+        man["hash_base_e1"] = json.load(open(os.path.join(r.base, "manifesto.json")))["hash_conjunto"]
+        _grava_dados(r.saida, ds, man)
+        print(json.dumps({k: {"n": v["n"], "fora_do_escopo": v["fora_do_escopo"], "hash": v["hash"][:12]} for k, v in man["particoes"].items()})); print("hash_conjunto", man["hash_conjunto"])
+        return 0
     import torch  # só depois: 'dados' não precisa de torch
     if getattr(r, "threads", None):
         torch.set_num_threads(r.threads)
@@ -112,11 +139,52 @@ def main(argv=None):
         if r.cmd == "reparo-treinar":
             from .repair_treino import treinar
             ds, man = carregar_dados_reparo(r.dados)
+            if r.oos:
+                e2 = json.load(open(os.path.join(r.oos, "manifesto.json")))
+                for k in ("treino_oos", "dev_oos"):
+                    v = [json.loads(l) for l in open(os.path.join(r.oos, k + ".jsonl"))]
+                    if RD_hash(v) != e2["particoes"][k]["hash"]:
+                        raise SystemExit("dataset %s não confere com o manifesto (hash)" % k)
+                    ds[k.replace("_oos", "")] = ds[k.replace("_oos", "")] + v
+                man = dict(man, hash_conjunto=hashlib.sha256((man["hash_conjunto"] + e2["hash_conjunto"]).encode()).hexdigest())
             cfg = {k: v for k, v in (("d", r.d), ("camadas", r.camadas), ("cabecas", r.cabecas), ("dropout", r.dropout), ("contexto", r.contexto)) if v is not None}
+            if r.nulo:
+                cfg["nulo"] = True
             res = treinar(ds, man, r.saida, config=cfg, semente=r.semente, passos=r.passos, lote_tam=r.lote, lr=r.lr, max_segundos=r.max_segundos,
                           max_memoria_mb=r.max_memoria_mb, max_exemplos=r.max_exemplos, retomar=r.retomar, threads=r.threads,
                           avaliar_cada=r.avaliar_cada, paciencia=r.paciencia, tokenizador=r.tokenizador, n_merges=r.merges)
             print(json.dumps(res, ensure_ascii=False, default=str, indent=1))
+            return 0
+        if r.cmd == "reparo-calibrar":
+            from . import repair_calibracao as CB, repair_checkpoint as RC, repair_modelo as RM
+            e2 = json.load(open(os.path.join(r.dados_e2, "manifesto.json")))
+            part = {}
+            for k in ("cal", "cego"):
+                part[k] = [json.loads(l) for l in open(os.path.join(r.dados_e2, k + ".jsonl"))]
+                if RD_hash(part[k]) != e2["particoes"][k]["hash"]:
+                    raise SystemExit("dataset %s não confere com o manifesto (hash)" % k)
+            os.makedirs(r.saida, exist_ok=True)
+            modelos = {"b0_fonte": (None, None)}
+            for spec in r.modelo:
+                nome, cam = spec.split("=", 1)
+                m, d = RC.carregar(cam)
+                modelos[nome] = (m, {"checkpoint": os.path.abspath(cam), "sha256": hashlib.sha256(open(cam, "rb").read()).hexdigest(), "passo": d["passo"],
+                                     "parametros": m.n_parametros(), "config": m.config})
+                if r.aleatorio_como == nome:
+                    torch.manual_seed(12345); a = RM.Localizador(m.config); a.bpe = m.bpe
+                    modelos["aleatorio"] = (a, {"semente_init": 12345, "config": m.config})
+            rel = {"dados_e2": e2["hash_conjunto"], "manifesto_e2": {k: e2[k] for k in ("semente", "frac_oos", "familias", "particoes")}, "modelos": {}}
+            for nome, (m, meta) in modelos.items():
+                cache = os.path.join(r.saida, "coleta-%s.json" % nome)
+                if os.path.exists(cache) and json.load(open(cache)).get("meta") == meta:
+                    col = json.load(open(cache))
+                else:
+                    print("coletando", nome, flush=True); t0 = time.time()
+                    col = {"meta": meta, "cal": CB.coletar(m, part["cal"]), "cego": CB.coletar(m, part["cego"]), "segundos": round(time.time() - t0, 1)}
+                    json.dump(col, open(cache, "w"))
+                print("==", nome, flush=True)
+                rel["modelos"][nome] = {"meta": meta, "analise": CB.analisar(col["cal"], col["cego"])}
+            json.dump(rel, open(os.path.join(r.saida, "relatorio.json"), "w"), ensure_ascii=False, indent=1)
             return 0
         if r.cmd == "reparo-avaliar":
             from . import repair_avaliacao as RA, repair_checkpoint as RC

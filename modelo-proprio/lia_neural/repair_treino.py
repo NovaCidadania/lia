@@ -1,5 +1,5 @@
 """Treino do localizador V2 (AdamW, aquecimento + cosseno, clip 1.0). O lote depende só de (semente, passo): retomar reproduz o mesmo treino.
-Escolhe o melhor checkpoint por perda de DESENVOLVIMENTO (nunca olha teste). Limites: passos, segundos, memória, exemplos."""
+Escolhe o melhor checkpoint por ACURÁCIA de desenvolvimento (nunca olha teste). Limites: passos, segundos, memória, exemplos."""
 import json, math, os, random, resource, time
 
 import torch
@@ -13,12 +13,16 @@ def rss_mb():
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
 
 
-def preparar(exemplos, contexto, bpe=None):
+def preparar(exemplos, contexto, bpe=None, nulo=False):
+    """alvo: índice da candidata; com a classe nula, 0 = 'nenhuma troca resolve' e as candidatas vão de 1 em diante.
+    Sem classe nula, exemplos fora do escopo (alvo -1) não têm rótulo e são ignorados."""
     out = []
     for e in exemplos:
+        if e["alvo"] < 0 and not nulo:
+            continue
         c = M.codificar(e["pedido"], e["codigo"], e["candidatos"], contexto, bpe)
         if c:
-            out.append((c, e["alvo"]))
+            out.append((c, (e["alvo"] + 1) if nulo else e["alvo"]))
     if not out:
         raise RuntimeError("nenhum exemplo cabe no contexto")
     return out
@@ -68,8 +72,9 @@ def treinar(ds, man, saida, *, config=None, semente=1, passos=4000, lote_tam=16,
         modelo, inicio, hist, est = M.Localizador(config), 0, [], None
         modelo.bpe = bpe
     ctx = modelo.config["contexto"]
-    treino = preparar(ds["treino"][:max_exemplos] if max_exemplos else ds["treino"], ctx, modelo.bpe)
-    dev = preparar(ds["dev"], ctx, modelo.bpe)
+    nulo = bool(modelo.config.get("nulo"))
+    treino = preparar(ds["treino"][:max_exemplos] if max_exemplos else ds["treino"], ctx, modelo.bpe, nulo)
+    dev = preparar(ds["dev"], ctx, modelo.bpe, nulo)
     opt = torch.optim.AdamW(modelo.parameters(), lr=lr, betas=(0.9, 0.98), weight_decay=0.05)
     if est:
         opt.load_state_dict(est)

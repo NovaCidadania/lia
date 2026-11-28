@@ -86,6 +86,116 @@ Leituras e cuidados:
 - Nada foi avaliado no teste; o teste atual está queimado e será substituído por um teste cego novo antes de qualquer afirmação de generalização.
 
 ## 6. Próximos experimentos (ordem)
-1. **E2 – calibração/abstenção**: classe "nenhuma troca resolve" treinada com exemplos fora do escopo e perda ponderada; medir falsos "concluído" e abstenção correta no dev.
-2. **E3 – mais variedade estrutural + teste cego novo**: famílias novas escritas ANTES de treinar (e um teste cego com famílias nunca vistas); comparar com E1b.
-3. **E4 – nível 2 (defeitos compostos/variável errada)** com saída por cópia (ponteiro) para um decodificador pequeno; só se E2/E3 mostrarem que a representação sustenta.
+(Revisado em 2026-11-28 depois do E2, ver §7–§9.) A prioridade passou a ser GERAÇÃO de código (E4), não localizar tokens.
+1. ~~E2 – calibração/abstenção~~ — feito (§7).
+2. E3 (variedade estrutural do localizador) — **absorvido pelo E4**: o E2 mostrou que o localizador não generaliza para famílias novas; investir mais nele não leva ao objetivo.
+3. **E4 – gerador de funções (nível 2)** — proposta em §8, custo em §9. Aguarda avaliação do usuário antes de treinar.
+
+## 7. E2 — calibração e abstenção (2026-11-28)
+
+**Calibrar não é aprender a programar.** O E2 não altera o que o modelo sabe; mede se a confiança dele serve para decidir quando NÃO responder. Os números de capacidade abaixo (quanto o modelo acerta) são os mesmos com ou sem calibração.
+
+### Protocolo (registrado antes de olhar o teste cego)
+- **Dados novos** (`lia_neural/familias5.py`, gerados por `reparo-dados-e2`, semente 1, `hash_conjunto 325830fc…`): 8 famílias de **calibração** e 12 de **teste cego** com regras de negócio (frete, aprovação, faixas de imposto, desconto por quantidade, troco, pontuação, validação de tamanho…), escritas antes de qualquer treino/ajuste do E2. Disjuntas por id entre si e do E1; checagem automática de **equivalência semântica** (mesmo comportamento em 30 entradas sorteadas) contra todas as 845 famílias do E1: nenhum par. A família `dias_no_mes` não gerou exemplos (domínio de entrada com só 13 valores < 15 testes exigidos) — o cego tem **11 famílias**; não foi corrigido depois de ver resultados.
+- **Fora do escopo** (~30 % de cal e cego): defeito que nenhuma troca atômica conserta (duas trocas, ou variável errada), verificado contra o oráculo. Resposta correta = abster-se.
+- O gerador agora barra mutantes com crescimento explosivo (`total *= total` derrubou a máquina na 1ª tentativa); regerar o dataset `rep-s4` deu hashes idênticos.
+- **Tudo que se ajusta usa só `cal`**: temperatura (NLL do alvo), combinador logístico (escolhido por leave-one-family-out), pontuador (menor AURC), decisão e limiar. Limiar = maior cobertura com **limite inferior de Wilson 95 % da precisão ≥ 95 %** e ≥ 20 aceitas; se não existir, o sistema **se abstém sempre** (não se força o resultado). `cego` só é medido.
+- Acerto = testes ocultos aprovados. Decisões: `topo1` (só o modelo), `topo1+vis` (e a suíte visível passa), `laço+vis` (1ª das 5 melhores que passa a visível).
+- Modelos: B0 (ordem de fonte), pesos aleatórios (mesma config do E1b), run3 (baseline bytes), E1b, e **E2b** = E1b + classe "nenhuma troca resolve" treinada com 3000 exemplos fora do escopo (`rep-e2b-nulo/melhor.pt`, passo 3250, sha `0303bc8e…`, 1 421 570 parâmetros, ~41 min). Checkpoints run3 (`3f364b07…`) e E1b (`a7a33b1e…`) conferidos intactos.
+- Relatório completo: `~/.lia/modelo-proprio/e2/calib-e1/relatorio.json` (+ `coleta-*.json` com logits e julgamentos por exemplo). Gráfico: `docs/e2-risco-cobertura.svg`.
+
+### Capacidade (antes de qualquer abstenção), dentro do escopo, testes ocultos aprovados no top-1
+
+| | dev E1 (8 fam.) | cal (8 fam. novas) | **cego (11 fam. novas)** |
+|---|---|---|---|
+| B0 ordem de fonte | 36,2 % | 9,2 % | 7,3 % |
+| pesos aleatórios | 33,8 % | 13,6 % | 13,6 % |
+| run3 (baseline bytes) | 17,5 % | 21,8 % | 9,3 % |
+| **E1b** | 49,8 % | 35,6 % | **18,4 %** |
+| E2b (classe nula) | — | 32,9 % | 13,7 % |
+
+**Este é o achado principal do E2:** o ganho do E1 não generaliza. Do dev para famílias de regras de negócio novas, o E1b cai de 49,8 % para 18,4 %, só +4,8 pp sobre pesos aleatórios. O localizador aprendeu padrões próximos das famílias de treino, não a relação pedido→comportamento.
+
+### Calibração
+- Temperatura (E1b): T = 6,25; NLL do alvo na cal 3,98 → 2,22. ECE da probabilidade do topo-1 (sem testes): cal 0,29 → 0,06, cego 0,51 → 0,12. O combinador logístico fica com ECE 0,04–0,05 na cal e 0,11–0,13 no cego.
+- Ou seja: **as probabilidades podem ser calibradas** (o modelo passa a dizer "18 %" quando acerta ~18 %), **mas não discriminam**: AURC no cego 0,81–0,87 para `topo1`, quase igual aos pesos aleatórios (0,82–0,85). Nas 2 % de tarefas em que o E1b está mais confiante sem rodar testes, acerta 27 %; os pesos aleatórios, 35 %.
+
+### Risco × cobertura e a meta de 95 %
+- **Nenhum modelo e nenhuma decisão atinge a meta com garantia estatística na calibração** → a política pré-registrada é abster-se sempre: **cobertura 0 %, precisão indefinida, 0 tarefas resolvidas**. Esse é o resultado honesto.
+- Descritivo (limiar por estimativa pontual ≥ 95 % na cal, sem garantia): o E1b com `laço+vis` e pontuação por margem aceita 20 de 1000 tarefas cegas (2 %) com 19 corretas (95 %); com p(T=1), 125 aceitas a 86,4 %. Amostra pequena demais para afirmar 95 %.
+- Sem abstenção, no cego (1000 tarefas, 287 fora do escopo):
+
+| decisão | modelo | aceitas | precisão | **falsos "concluído"** | resolvidas (de todas) | fora do escopo aceitas |
+|---|---|---|---|---|---|---|
+| `laço+vis` | B0 | 401 | 74,3 % | 103 | 29,8 % | 24 |
+| `laço+vis` | aleatório | 352 | 75,0 % | 88 | 26,4 % | 19 |
+| `laço+vis` | run3 | 423 | 80,1 % | 84 | 33,9 % | 19 |
+| `laço+vis` | **E1b** | 416 | 81,5 % | **77** | 33,9 % | 16 |
+| `laço+vis` | E2b | 390 | 74,9 % | 98 | 29,2 % | 19 |
+| `topo1+vis` | E1b | 164 | 79,9 % | 33 | 13,1 % | 6 |
+| `topo1` | E1b | 1000 | 13,1 % | — | 13,1 % | 287 |
+
+- **Quem dá a precisão é a suíte visível, não o modelo**: com ela, pesos aleatórios chegam a 75–80 % e B0 a 74–84 %. E **3 testes visíveis não bastam**: entre 16 % e 26 % das aceitas são falsos "concluído" (conforme modelo e decisão). A regra atual do runtime ("visível passou ⇒ concluído") é fraca demais para a exigência de zero falso "concluído".
+- Classe nula (E2b): detecta fora do escopo com AUROC 0,63 (fraco); escolhe "não sei" em 32 % dos fora do escopo e em 11 % dos solucionáveis, e piorou a capacidade no cego (18,4 → 13,7 %). **Não adotada.**
+
+### Por família (cego, dentro do escopo, top-1 testes ocultos; última coluna = E1b `laço+vis` sem abstenção)
+
+| família | B0 | aleatório | E1b | E2b | E1b laço+vis: corretas/aceitas |
+|---|---|---|---|---|---|
+| acima_da_media | 10 % | 19 % | 23 % | 38 % | 59/60 (98 %) |
+| conta_ab | 3 % | 28 % | 16 % | 12 % | 17/23 (74 %) |
+| desconto_por_quantidade | 0 % | 8 % | 5 % | 0 % | 14/16 (88 %) |
+| imposto_faixas | 9 % | 0 % | 0 % | 0 % | 2/6 (33 %) |
+| maior_sequencia | 0 % | 6 % | 38 % | 26 % | 34/36 (94 %) |
+| mesma_paridade | 9 % | 18 % | 39 % | 31 % | 56/69 (81 %) |
+| pontuacao_jogo | 0 % | 15 % | 3 % | 5 % | 33/37 (89 %) |
+| repetidos_vizinhos | 0 % | 27 % | 27 % | 9 % | 29/40 (72 %) |
+| tamanho_valido | 0 % | 9 % | 2 % | 2 % | 17/36 (47 %) |
+| tem_duplicado | 34 % | 22 % | 33 % | 14 % | 47/57 (82 %) |
+| troco_moedas | 6 % | 3 % | 12 % | 6 % | 31/36 (86 %) |
+
+Regras de negócio com faixas e porcentagens (`imposto_faixas`, `desconto_por_quantidade`, `tamanho_valido`) ficam em 0–5 %: exatamente o tipo de raciocínio que queremos.
+
+### Conclusões do E2
+1. A abstenção está implementada e medida (temperatura, logística, Wilson, política que prefere não responder). Com o modelo atual ela **corretamente se recusa a declarar qualquer coisa** — não há confiança que mereça 95 %.
+2. A confiança do localizador não separa acerto de erro em famílias novas; calibração não resolve falta de capacidade.
+3. A segurança real veio da execução de testes. No E4 isso vira regra de projeto: geração → verificação por execução → só então qualquer afirmação, e o runtime deve relatar "passou em N testes visíveis", não "resolvido", enquanto a evidência for fraca.
+4. Continuar refinando um classificador de trocas atômicas não leva a "programar". Próximo passo: gerador (§8).
+
+## 8. Proposta para o E4 — gerador de funções (nível 2)
+
+### Objetivo e tarefa
+Entrada: pedido em português + código existente (vazio ou só a assinatura, para função nova). Saída: **a função completa** como sequência de tokens gerada pela rede. Nada de catálogo de transformações: a rede escreve o código, token por token.
+
+### Decisões e justificativa
+1. **Decoder autorregressivo (prefix-LM, decoder-only)** em vez de encoder-decoder: um único bloco de Transformer; atenção bidirecional no prefixo (pedido+código) e causal na saída. Mesma capacidade por parâmetro, código e cache mais simples, e o mesmo formato serve para multiarquivo depois (contexto concatenado). Encoder-decoder fica como ablação se a cópia de longa distância falhar.
+2. **Mecanismo de cópia (pointer-generator)**: p(token) = g·p_vocab + (1−g)·Σ atenção sobre posições do prefixo com aquele token. Em modificação, 70–95 % da saída é cópia do código de entrada (nomes, assinatura, linhas que não mudam). Modelos pequenos treinados do zero aprendem a copiar devagar; um ponteiro explícito torna nomes nunca vistos copiáveis e preserva interfaces por construção. Ablação obrigatória: com e sem cópia.
+3. **Saída = função inteira normalizada** (`ast.unparse` no alvo de treino): forma canônica reduz variância do alvo. Diffs/edit-scripts são mais curtos, mas não servem para função nova; ficam para o nível multi-trecho.
+4. **Tokenizador**: BPE próprio de ~4096 com byte fallback (o E1 mostrou o ganho), pré-tokenizador neutro de linguagem (identificadores, números, operadores compostos, indentação como unidade), tokens especiais `<pedido> <codigo> <saida> <fim> <nao_sei> <lang:py>`. A tag de linguagem e o pré-tokenizador sem regra específica de Python permitem acrescentar JS/TS/C#/PHP retreinando o BPE no corpus maior.
+5. **Abstenção nativa**: o alvo pode ser `<nao_sei>` (pedido contraditório, fora de alcance). Em inferência: amostrar N (8) candidatos + guloso; filtros determinísticos (sintaxe, assinatura preservada, testes visíveis); se nenhum passa, abster; confiança calibrada na partição `cal` como no E2.
+6. **Dados (todos com verificação por execução)**: gerador de programas a partir de uma gramática de regras de negócio (limiares, faixas, descontos, validações com `raise ValueError`, laços com acumulador, retorno antecipado, texto, dicionários). Do mesmo AST saem o código, a descrição em português e os testes. Tarefas: (a) especificação → função; (b) reparo (defeitos no AST, inclusive multi-token e variável errada); (c) **modificação**: P → P′ com pedido derivado da diferença ("o desconto passa a valer a partir de 20 unidades"), testes do comportamento novo **e testes de regressão** onde P e P′ devem concordar; (d) `<nao_sei>`.
+7. **Contra "reprodução de padrões sintéticos"**: holdout ESTRUTURAL (combinações da gramática nunca vistas no treino) + **conjunto cego escrito à mão antes do treino** (≥ 40 tarefas de regra de negócio com testes, no estilo de §7) — esta é a métrica principal. As partições cal/cego do E2 continuam proibidas para treino.
+8. **Pré-treino**: com só dados sintéticos, um modelo de 6–16 M parâmetros aprende sintaxe estreita. Opção a decidir pelo usuário: pré-treinar como modelo de linguagem em código-fonte com licença permissiva disponível localmente (biblioteca padrão do Python, PSF, ~12 MB ≈ 3–4 M tokens). Não é modelo de terceiros, mas é **dado de terceiros**; até agora nada de terceiros foi usado, por isso não incluí sem autorização. Os cinco repositórios de avaliação **nunca** entram no treino.
+
+### Critérios de sucesso do E4 (pré-registro)
+- Métrica principal: **% de tarefas realmente resolvidas** no conjunto cego escrito à mão = testes ocultos do comportamento pedido **e** testes de regressão aprovados, assinatura preservada.
+- Também: pass@1 guloso; resolvidas com amostragem+filtro; taxa de soluções incorretas aceitas (falsos "concluído", meta 0); abstenção correta; risco×cobertura; por família/estrutura. Sintaxe válida só como diagnóstico, nunca como sucesso.
+- Baselines: pesos aleatórios; "copiar a entrada sem mudar" (para modificação/reparo); o localizador E1b + laço (onde aplicável).
+
+## 9. Capacidade desta máquina e custo do primeiro gerador
+
+Medido com `lia_neural/bench_capacidade.py` (decoder-only, vocab 4096, contexto 768, lote 8, 8 threads, fp32, pesos aleatórios; JSON em `~/.lia/modelo-proprio/e2/bench-*.json`). A GT 750M (Kepler GK107, compute 3.0, 2 GB) **não é suportada** pelo PyTorch atual: tudo é CPU.
+
+| config | parâmetros | s/passo | tokens de treino/h | pico RAM | geração sem cache |
+|---|---|---|---|---|---|
+| xs d128 L4 | 1,4 M | 4,1 | 5,4 M | 2,1 GB | 71 tok/s |
+| s d256 L6 | 6,0 M | 6,0 | 3,7 M | 3,5 GB | 30 tok/s |
+| m d384 L8 | 16,1 M | 13,0 | 1,7 M | 6,2 GB | 12,5 tok/s |
+| l d512 L8 | 27,7 M | 16,1 | 1,4 M | 7,9 GB | 8 tok/s |
+| xl d640 L10 | 52,3 M | 29,4 | 0,75 M | 11,8 GB | 4,3 tok/s |
+| xxl d768 L12 | 88,8 M | 103,5 | 0,21 M | 13,1 GB | 2,7 tok/s |
+
+- **Maior que cabe**: ~50 M parâmetros (xl). O xxl já entra em pressão de memória (3,5× mais lento por passo que o xl).
+- **Maior que se treina razoavelmente**: a ~20 tokens/parâmetro, xs precisa de ~5 h, s de ~33 h, m de ~8 dias, xl de ~2 meses. Na prática: **s (6 M) é o ponto de trabalho**, m (16 M) é o teto para uma rodada longa justificada por evidência, e xl só serve para inferência ou ajuste fino curto.
+- **Primeiro gerador (G1)**: s, contexto 512, ~60 M tokens supervisionados (~200 mil tarefas de ~300 tokens) → **~16–20 h por rodada**. Ablações mínimas: xs com a mesma receita (~11 h) e s sem cópia (~16–20 h). Total ≈ **2–3 dias de CPU**, mais a geração e verificação dos dados (horas).
+- Inferência: sem cache de KV, 8 amostras × 150 tokens no modelo s ≈ 40 s por tarefa. É preciso implementar o cache de KV antes da avaliação (estimo 5–10× mais rápido) e manter o cego em centenas de tarefas, não milhares.
