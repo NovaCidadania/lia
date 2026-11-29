@@ -76,6 +76,17 @@ def main(argv=None):
     rc.add_argument("--dados-e2", required=True); rc.add_argument("--modelo", action="append", default=[], help="nome=caminho.pt (repetível)")
     rc.add_argument("--aleatorio-como", help="nome de um --modelo: avalia também pesos aleatórios com a mesma config/tokenizador")
     rc.add_argument("--saida", required=True); rc.add_argument("--threads", type=int)
+    pc = sub.add_parser("pretreino-corpus", help="E4: corpus da stdlib + tokenizador BPE próprio"); pc.add_argument("--saida", required=True)
+    pc.add_argument("--pt-de", help="dataset E1 cujo TREINO fornece texto em português para o tokenizador"); pc.add_argument("--vocab", type=int, default=4096)
+    pt = sub.add_parser("pretreino-treinar"); pt.add_argument("--corpus", required=True); pt.add_argument("--saida", required=True)
+    pt.add_argument("--config", default="s", choices=["xs", "s", "m"]); pt.add_argument("--sem-copia", action="store_true")
+    pt.add_argument("--semente", type=int, default=1); pt.add_argument("--passos", type=int, default=6000); pt.add_argument("--lote", type=int, default=8)
+    pt.add_argument("--contexto", type=int, default=512); pt.add_argument("--lr", type=float); pt.add_argument("--avaliar-cada", type=int, default=250)
+    pt.add_argument("--max-segundos", type=float); pt.add_argument("--max-memoria-mb", type=int); pt.add_argument("--threads", type=int); pt.add_argument("--retomar"); pt.add_argument("--paciencia", type=int, help="avaliações sem melhora na val antes de parar")
+    pv = sub.add_parser("pretreino-avaliar", help="acerto exato da próxima linha em arquivos de validação"); pv.add_argument("--corpus", required=True)
+    pv.add_argument("--checkpoint", action="append", required=True); pv.add_argument("--n", type=int, default=300); pv.add_argument("--threads", type=int)
+    pa = sub.add_parser("pretreino-amostrar"); pa.add_argument("--checkpoint", required=True); pa.add_argument("--prompt", required=True)
+    pa.add_argument("--tokens", type=int, default=120); pa.add_argument("--temperatura", type=float, default=0.0)
     rt = sub.add_parser("reparo-treinar"); rt.add_argument("--dados", required=True); rt.add_argument("--saida", required=True)
     rt.add_argument("--semente", type=int, default=1); rt.add_argument("--passos", type=int, default=4000); rt.add_argument("--lote", type=int, default=16)
     rt.add_argument("--lr", type=float, default=1e-3); rt.add_argument("--max-segundos", type=float); rt.add_argument("--max-memoria-mb", type=int)
@@ -121,6 +132,42 @@ def main(argv=None):
         man["hash_base_e1"] = json.load(open(os.path.join(r.base, "manifesto.json")))["hash_conjunto"]
         _grava_dados(r.saida, ds, man)
         print(json.dumps({k: {"n": v["n"], "fora_do_escopo": v["fora_do_escopo"], "hash": v["hash"][:12]} for k, v in man["particoes"].items()})); print("hash_conjunto", man["hash_conjunto"])
+        return 0
+    if r.cmd == "pretreino-corpus":
+        from . import gerador_treino as GT
+        pt_txt = [json.loads(l)["pedido"] for l in open(os.path.join(r.pt_de, "treino.jsonl"))] if r.pt_de else []
+        man = GT.preparar_corpus(r.saida, r.vocab, pt_txt)
+        print(json.dumps({"particoes": {k: {x: v[x] for x in ("arquivos", "bytes", "tokens", "bytes_por_token")} for k, v in man["particoes"].items()},
+                          "tokenizador": {k: v for k, v in man["tokenizador"].items() if k != "especiais"}, "hash_corpus": man["hash_corpus"]}, indent=1))
+        return 0
+    if r.cmd == "pretreino-treinar":
+        from . import gerador_treino as GT
+        res = GT.treinar(r.corpus, r.saida, config=r.config, copia=not r.sem_copia, semente=r.semente, passos=r.passos, lote=r.lote, contexto=r.contexto,
+                         lr=r.lr, avaliar_cada=r.avaliar_cada, max_segundos=r.max_segundos, max_memoria_mb=r.max_memoria_mb, threads=r.threads, retomar=r.retomar, paciencia=r.paciencia,
+                         log=lambda s: print(s, flush=True))
+        print(json.dumps(res, ensure_ascii=False, default=str, indent=1))
+        return 0
+    if r.cmd == "pretreino-avaliar":
+        import torch as _t
+        from . import gerador_treino as GT
+        if r.threads:
+            _t.set_num_threads(r.threads)
+        ids, bpe, man = GT.carregar_corpus(r.corpus)
+        pos = GT.posicoes_linha(ids["val"], bpe, r.n)
+        for c in r.checkpoint:
+            m, d = GT.carregar(c)
+            if d["hash_corpus"] != man["hash_corpus"]:
+                raise SystemExit("checkpoint de outro corpus: %s" % c)
+            jan = GT.janelas_val(ids["val"], m.config["contexto"])
+            print(json.dumps({"checkpoint": c, "passo": d["passo"], "parametros": m.n_parametros(), "copia": m.config["copia"],
+                              **{k: round(v, 4) for k, v in GT.avaliar(m, jan, bpe).items() if v is not None}, **GT.acerto_proxima_linha(m, ids["val"], bpe, pos)}), flush=True)
+        return 0
+    if r.cmd == "pretreino-amostrar":
+        from . import gerador_treino as GT, gerador_modelo as GM
+        m, _ = GT.carregar(r.checkpoint)
+        ids = [GM.esp(m.bpe.n_vocab, "<arquivo>")] + m.bpe.codificar(r.prompt)[0]
+        out = m.gerar(ids, r.tokens, parar=(GM.esp(m.bpe.n_vocab, "<arquivo>"),), temperatura=r.temperatura)
+        print(r.prompt + m.bpe.decodificar(out))
         return 0
     import torch  # só depois: 'dados' não precisa de torch
     if getattr(r, "threads", None):

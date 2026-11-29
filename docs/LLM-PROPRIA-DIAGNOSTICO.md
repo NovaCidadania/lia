@@ -199,3 +199,42 @@ Medido com `lia_neural/bench_capacidade.py` (decoder-only, vocab 4096, contexto 
 - **Maior que se treina razoavelmente**: a ~20 tokens/parâmetro, xs precisa de ~5 h, s de ~33 h, m de ~8 dias, xl de ~2 meses. Na prática: **s (6 M) é o ponto de trabalho**, m (16 M) é o teto para uma rodada longa justificada por evidência, e xl só serve para inferência ou ajuste fino curto.
 - **Primeiro gerador (G1)**: s, contexto 512, ~60 M tokens supervisionados (~200 mil tarefas de ~300 tokens) → **~16–20 h por rodada**. Ablações mínimas: xs com a mesma receita (~11 h) e s sem cópia (~16–20 h). Total ≈ **2–3 dias de CPU**, mais a geração e verificação dos dados (horas).
 - Inferência: sem cache de KV, 8 amostras × 150 tokens no modelo s ≈ 40 s por tarefa. É preciso implementar o cache de KV antes da avaliação (estimo 5–10× mais rápido) e manter o cego em centenas de tarefas, não milhares.
+
+## 10. E4 · fase 0 — pré-treino na biblioteca padrão do Python (autorizado pelo usuário em 2026-11-28)
+
+**O que é e o que não é.** Modelo de linguagem causal próprio (pesos aleatórios no início) treinado no código-fonte da stdlib instalada (licença PSF-2.0). Ensina sintaxe, estilo e cópia de identificadores. **Perplexidade baixa não é "saber programar"**: a capacidade só será medida nas tarefas do E4 (gerar/modificar funções com testes) e no conjunto cego escrito à mão.
+
+### Corpus e tokenizador (`lia_neural/corpus_stdlib.py`, `pretreino-corpus`)
+- `/usr/lib/python3.14`, sem testes, site-packages, tabelas geradas (`encodings/`, `pydoc_data/`, `unicodedata`), `_pydecimal`, arquivos > 400 kB; deduplicado por sha256. Divisão **por arquivo** (hash do caminho): treino 502 arquivos / 9,31 MB / 3,39 M tokens; validação 10 arquivos / 0,36 MB / 0,13 M tokens. Manifesto com sha256 de cada arquivo e da licença; `hash_corpus 9c35ec43…`.
+- Os cinco repositórios do usuário não são lidos (teste automático). Nenhuma das 20 famílias de calibração/cego tem 2 linhas consecutivas do corpo no corpus.
+- BPE próprio de 4096 tokens (3832 merges + 8 especiais: `<pad> <arquivo> <pedido> <codigo> <saida> <fim> <nao_sei> <lang:py>`), treinado no treino da stdlib + 12 000 pedidos em português do treino do E1. Byte fallback, ~2,7 bytes/token. O treinador ficou incremental (mesmos merges que o de referência, verificado em teste); o pré-tokenizador não descarta mais letras fora de À-ÿ.
+
+### Modelo (`lia_neural/gerador_modelo.py`)
+Decoder-only pre-norm, embeddings amarrados, posição aprendida, contexto 512; máscara de prefixo bidirecional (vazia no pré-treino); cópia pointer-generator na perda e na geração; cache de K/V (geração com cache = recomputação, em teste).
+
+### Piloto comparativo (mesmo orçamento: 1000 passos × 8 × 512 = 4,1 M tokens ≈ 1,2 época; mesmas 96 janelas de validação; semente 1)
+
+| config | parâmetros | perda val (nats/token) | bits/byte val | tempo |
+|---|---|---|---|---|
+| xs + cópia | 1,4 M | 3,285 | 1,65 | 18 min |
+| **s + cópia** | 6,0 M | **2,977** | **1,50** | 38 min |
+| s sem cópia | 6,0 M | 3,571 | 1,80 | 39 min |
+
+- A cópia vale −0,59 nats/token a custo de tempo igual; até o xs com cópia é melhor que o s sem cópia. **Cópia fica.**
+- O s aprende mais por token que o xs. O m (16 M) não foi tentado: com 3,4 M tokens únicos o limite é dado, não compute; um modelo maior decoraria antes.
+- Rodada longa: s + cópia, 8000 passos (~33 M tokens, ~10 épocas), cosseno, parada se a val não melhorar em 6 avaliações; `melhor.pt` = menor perda de val.
+
+### Resultado da rodada longa (`~/.lia/modelo-proprio/pt-s-copia-r1/melhor.pt`, passo 8000, sha `19d2abd8…`, 6 050 561 parâmetros, 5,2 h, pico 2,3 GB)
+
+| passo | épocas | perda treino | perda val | bits/byte val |
+|---|---|---|---|---|
+| 1000 | 1,2 | 3,03 | 2,84 | 1,43 |
+| 2000 | 2,4 | 2,49 | 2,42 | 1,22 |
+| 4000 | 4,8 | 2,12 | 2,15 | 1,08 |
+| 6000 | 7,2 | 1,94 | 2,02 | 1,01 |
+| 8000 | 9,7 | 1,86 | **1,97** | **0,99** |
+
+- A validação (arquivos nunca vistos) melhorou até o fim e a distância treino/val é pequena (0,11 nats): ainda não decorou; mais passos dariam ganho pequeno (−0,02 nos últimos 1000).
+- **Próxima linha exata** em 248 linhas de validação (contexto real, guloso): **2,4 %** (piloto s: 0 %); prefixo correto em média 12 % da linha. Acerta construções frequentes (`except ValueError:`, `encoding = "utf-8"` no lugar de `"locale"`), erra o resto.
+- Amostras livres degeneram em repetição (`the n of the n of…`) e invertem lógica (`maior_de_dois` devolve `a` nos dois ramos). **O modelo aprendeu forma (indentação, docstrings, palavras-chave, cópia de nomes: g≈0,54), não semântica.** É o esperado para 6 M parâmetros e 3,4 M tokens; o pré-treino serve de inicialização para o ajuste nas tarefas do E4, não como resultado.
+- Limite de dado: com 3,4 M tokens únicos, repetir mais épocas rende pouco. Aumentar o corpus (outras fontes permissivas) é a alavanca maior que aumentar o modelo; isso depende de nova autorização.
