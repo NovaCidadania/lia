@@ -87,6 +87,19 @@ def main(argv=None):
     pv.add_argument("--checkpoint", action="append", required=True); pv.add_argument("--n", type=int, default=300); pv.add_argument("--threads", type=int)
     pa = sub.add_parser("pretreino-amostrar"); pa.add_argument("--checkpoint", required=True); pa.add_argument("--prompt", required=True)
     pa.add_argument("--tokens", type=int, default=120); pa.add_argument("--temperatura", type=float, default=0.0)
+    e4d = sub.add_parser("e4-dados", help="E4: tarefas de função (criar/reparar/modificar/não sei) com divisão por estrutura")
+    e4d.add_argument("--saida", required=True); e4d.add_argument("--semente", type=int, default=1); e4d.add_argument("--n-treino", type=int, default=60000)
+    e4t = sub.add_parser("e4-treinar"); e4t.add_argument("--dados", required=True); e4t.add_argument("--saida", required=True)
+    e4t.add_argument("--init", help="checkpoint pré-treinado (omitir = pesos aleatórios)"); e4t.add_argument("--corpus", help="corpus do pré-treino (tokenizador) se --init omitido")
+    e4t.add_argument("--sem-copia", action="store_true"); e4t.add_argument("--semente", type=int, default=1); e4t.add_argument("--passos", type=int, default=4000)
+    e4t.add_argument("--lote", type=int, default=8); e4t.add_argument("--lr", type=float, default=3e-4); e4t.add_argument("--avaliar-cada", type=int, default=500)
+    e4t.add_argument("--n-dev-gerar", type=int, default=120); e4t.add_argument("--paciencia", type=int, default=4); e4t.add_argument("--max-segundos", type=float)
+    e4t.add_argument("--threads", type=int)
+    e4a = sub.add_parser("e4-avaliar"); e4a.add_argument("--dados", required=True); e4a.add_argument("--modelo", action="append", default=[], help="nome=caminho.pt")
+    e4a.add_argument("--aleatorio-como", help="avalia pesos aleatórios com a config deste --modelo"); e4a.add_argument("--particoes", default="dev")
+    e4a.add_argument("--baselines", action="store_true"); e4a.add_argument("--saida", required=True); e4a.add_argument("--threads", type=int); e4a.add_argument("--n", type=int)
+    e4c = sub.add_parser("e4-calibrar", help="limiar de abstenção ajustado só na cal, aplicado a teste/teste_novo/cego")
+    e4c.add_argument("--avaliacao", required=True, action="append", help="JSON(s) do e4-avaliar"); e4c.add_argument("--saida", required=True)
     rt = sub.add_parser("reparo-treinar"); rt.add_argument("--dados", required=True); rt.add_argument("--saida", required=True)
     rt.add_argument("--semente", type=int, default=1); rt.add_argument("--passos", type=int, default=4000); rt.add_argument("--lote", type=int, default=16)
     rt.add_argument("--lr", type=float, default=1e-3); rt.add_argument("--max-segundos", type=float); rt.add_argument("--max-memoria-mb", type=int)
@@ -169,10 +182,70 @@ def main(argv=None):
         out = m.gerar(ids, r.tokens, parar=(GM.esp(m.bpe.n_vocab, "<arquivo>"),), temperatura=r.temperatura)
         print(r.prompt + m.bpe.decodificar(out))
         return 0
+    if r.cmd == "e4-dados":
+        from . import e4_tarefas as ET
+        ds, man = ET.gerar(r.semente, r.n_treino)
+        erros = ET.sem_vazamento(ds)
+        if erros:
+            raise SystemExit("vazamento: " + "; ".join(erros))
+        _grava_dados(r.saida, ds, man)
+        print(json.dumps({k: {x: v[x] for x in ("n", "tipos", "assinaturas", "moldes")} for k, v in man["particoes"].items()}, ensure_ascii=False)); print("hash_conjunto", man["hash_conjunto"])
+        return 0
+    if r.cmd == "e4-treinar":
+        from . import e4_treino as E4T
+        res = E4T.treinar(r.dados, r.saida, init=r.init, corpus=r.corpus, copia=not r.sem_copia, semente=r.semente, passos=r.passos, lote_tam=r.lote, lr=r.lr,
+                          avaliar_cada=r.avaliar_cada, n_dev_gerar=r.n_dev_gerar, paciencia=r.paciencia, max_segundos=r.max_segundos, threads=r.threads,
+                          log=lambda x: print(x, flush=True))
+        print(json.dumps(res, ensure_ascii=False, default=str, indent=1))
+        return 0
+    if r.cmd == "e4-avaliar":
+        import torch as _t
+        from . import e4_avaliacao as EA, e4_treino as E4T, gerador_treino as GT, gerador_modelo as GM
+        if r.threads:
+            _t.set_num_threads(r.threads)
+        parts = r.particoes.split(",")
+        ds, man = E4T.carregar_tarefas(r.dados, [p for p in parts if p != "cego"])
+        if "cego" in parts:
+            ds["cego"] = EA.tarefas_cego()
+        sistemas = {}
+        if r.baselines:
+            sistemas["copia_entrada"] = ("copia", None, {}); sistemas["busca_trocas"] = ("busca_trocas", None, {})
+        for spec in r.modelo:
+            nome, cam = spec.split("=", 1)
+            m, d = GT.carregar(cam)
+            sistemas[nome] = ("modelo", m, {"checkpoint": os.path.abspath(cam), "sha256": hashlib.sha256(open(cam, "rb").read()).hexdigest(), "passo": d["passo"],
+                                            "parametros": m.n_parametros(), "extras": d.get("extras", {})})
+            if r.aleatorio_como == nome:
+                _t.manual_seed(12345); a = GM.Gerador(m.config); a.bpe = m.bpe
+                sistemas["aleatorio"] = ("modelo", a, {"semente_init": 12345})
+        rel = {"dados": man["hash_conjunto"], "particoes": parts, "sistemas": {}}
+        os.makedirs(os.path.dirname(os.path.abspath(r.saida)), exist_ok=True)
+        for nome, (tipo, m, meta) in sistemas.items():
+            rel["sistemas"][nome] = {"meta": meta, "particoes": {}}
+            for p in parts:
+                ts = ds[p][:r.n] if r.n else ds[p]
+                print("==", nome, p, len(ts), flush=True); t0 = time.time()
+                rs = EA.avaliar(ts, tipo, m, log=lambda x: print(x, flush=True))
+                res = EA.resumo(rs); res["segundos_total"] = round(time.time() - t0, 1); res["rss_mb"] = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024)
+                rel["sistemas"][nome]["particoes"][p] = {"resumo": res, "resultados": rs}
+                print(json.dumps({k: res[k] for k in ("resolvidas", "n_solucionaveis", "resolvidas_pct", "intervalo_resolvidas_wilson95", "falsos_concluido",
+                                                      "abstencao_correta_fora_do_escopo", "guloso_resolvidas_pct", "sintaxe_ok_pct_propostas", "segundos_por_tarefa")}, ensure_ascii=False), flush=True)
+                json.dump(rel, open(r.saida, "w"), ensure_ascii=False, indent=1)
+        return 0
     import torch  # só depois: 'dados' não precisa de torch
     if getattr(r, "threads", None):
         torch.set_num_threads(r.threads)
     from .checkpoint import CheckpointInvalido, carregar
+    if r.cmd == "e4-calibrar":
+        from . import e4_calibracao as EC
+        out = {}
+        for cam in r.avaliacao:
+            rel = json.load(open(cam))
+            for nome, v in EC.relatorio(rel).items():
+                out[nome] = dict(v, avaliacao=os.path.abspath(cam), dados=rel["dados"])
+                print(nome, json.dumps({k: v[k] for k in v if k != "curva_cal"}, ensure_ascii=False), flush=True)
+        json.dump(out, open(r.saida, "w"), ensure_ascii=False, indent=1)
+        return 0
     if r.cmd == "treinar":
         from .treino import treinar
         ds, man = carregar_dados(r.dados)

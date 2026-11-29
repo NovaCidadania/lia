@@ -238,3 +238,66 @@ Decoder-only pre-norm, embeddings amarrados, posição aprendida, contexto 512; 
 - **Próxima linha exata** em 248 linhas de validação (contexto real, guloso): **2,4 %** (piloto s: 0 %); prefixo correto em média 12 % da linha. Acerta construções frequentes (`except ValueError:`, `encoding = "utf-8"` no lugar de `"locale"`), erra o resto.
 - Amostras livres degeneram em repetição (`the n of the n of…`) e invertem lógica (`maior_de_dois` devolve `a` nos dois ramos). **O modelo aprendeu forma (indentação, docstrings, palavras-chave, cópia de nomes: g≈0,54), não semântica.** É o esperado para 6 M parâmetros e 3,4 M tokens; o pré-treino serve de inicialização para o ajuste nas tarefas do E4, não como resultado.
 - Limite de dado: com 3,4 M tokens únicos, repetir mais épocas rende pouco. Aumentar o corpus (outras fontes permissivas) é a alavanca maior que aumentar o modelo; isso depende de nova autorização.
+
+## 11. E4 · treino supervisionado em tarefas executáveis (2026-11-29) — portão de promoção NÃO atingido
+
+### Dados e protocolo (`lia_neural/e4_tarefas.py`, `e4_cego.py`, `e4_sandbox.py`, `e4_avaliacao.py`, `e4_treino.py`, `e4_calibracao.py`)
+- Tarefas sintéticas `criar` 35 % · `reparar` 30 % · `modificar` 30 % (comportamento novo + testes de **regressão**) · `nao_sei` 5 % (fora do escopo: só a abstenção é correta). Cada tarefa tem pedido em português, código de entrada, testes visíveis e ocultos; o oráculo executa a referência.
+- Divisão **por estrutura**: a assinatura de composição (molde + escolhas estruturais canonizadas) é sorteada por hash em treino/dev/cal/teste; os moldes `vizinhos` e `digitos` existem **só** em `teste_novo`. Checagem automática: nenhuma assinatura nem alvo normalizado repetido entre partições. Conjunto `e4-dados-s1`, hash `0d94228e…73324a` (60 000 treino, 400 dev/cal/teste, 200 teste_novo).
+- **Cego escrito à mão** (40 tarefas: 12 criar, 12 reparar, 10 modificar, 6 fora do escopo), fixado antes de qualquer treino do E4, nomes e regras de negócio que não existem nos moldes.
+- **Regra do runtime para "concluído"**: código passa na lista branca da AST e roda em subprocesso isolado (`-I -S`, 400 MB, 20 s CPU, limite de linhas); mesma interface (nome e parâmetros); para reparar/modificar o código mudou e o diff é proporcional; **todos** os testes visíveis passam. "Resolvido" exige também os ocultos e a regressão — suíte visível verde sozinha não conta.
+- Propostas: 1 gulosa + 4 amostras (T=0,8, top-40); escolhe o maior grupo de propostas concluídas idênticas; confiança = fração do grupo.
+- Ajustes só no dev (lr 3e-4 vs 1e-4, 3000 passos: 31,7 % vs 21,7 % resolvidas gulosas em 120 tarefas de dev → lr 3e-4, 5000 passos). Melhor checkpoint por resolvidas no dev. Limiar de abstenção só na cal (Wilson inferior ≥ 95 % com ≥ 20 aceitos; senão abster sempre).
+
+### Rodadas (config s, 6,05 M parâmetros; 4 em paralelo, 2 threads cada, ≈ 3,9 h cada, pico 2,1–2,2 GB)
+
+| rodada | início | cópia | semente | melhor passo | dev guloso | sha256 `melhor.pt` |
+|---|---|---|---|---|---|---|
+| R1 | pré-treino stdlib (`19d2abd8…`) | sim | 1 | 5000 | 35,0 % | `177543fa…2a550bce` |
+| R2 | pré-treino stdlib | sim | 2 | 4000 | 33,3 % | `909b1fbd…f42a4e5a` |
+| R3 | aleatório | sim | 1 | 5000 | 34,2 % | `9f8ccb0c…95727e7d` |
+| R4 | aleatório | não | 1 | 5000 | 30,8 % | `1d074bda…1009f666` |
+
+A perda de dev **sobe** o tempo todo (1,1 → 2,2 nats) enquanto a de treino vai a 0,003: o modelo decora os moldes; a taxa de resolvidas sobe devagar mesmo assim.
+
+### Resultado (resolvidas entre as solucionáveis, 5 propostas, antes do limiar; entre parênteses falsos "concluído")
+
+| sistema | cal (379) | teste (374) | **teste_novo** (187, moldes novos) | **cego** (34) | fora do escopo abstido (cego) |
+|---|---|---|---|---|---|
+| cópia da entrada | 0 % | 0 % | 0 % | 0 % | 0/6 |
+| busca de trocas (determinístico) | 28,2 % (11) | 26,2 % (8) | 24,6 % (12) | **17,6 %** (0) | 6/6 |
+| pesos aleatórios | 0 % | 0 % | 0 % | 0 % | 6/6 |
+| R1 pré-treino s1 | 57,8 % (10) | **48,9 %** [43,9–54,0] (17) | **0 %** (1) | **0 %** (0) | 6/6 |
+| R2 pré-treino s2 | 52,2 % (4) | 42,2 % (20) | 0 % (3) | 0 % (0) | 6/6 |
+| R3 aleatório + cópia | 62,0 % (25) | 40,6 % (22) | 0 % (1) | 0 % (0) | 6/6 |
+| R4 aleatório sem cópia | 67,8 % (9) | 44,4 % (23) | 0 % (0) | 0 % (0) | 6/6 |
+
+Tempo ≈ 1–1,4 s por tarefa (5 propostas + sandbox), RSS da avaliação ≈ 0,5 GB.
+
+**Limiar calibrado na cal e aplicado sem mudança** (aceitos / falsos aceitos): R1 cal 96/0 → teste 33/**4** (precisão 88 %); R2 cal 202/4 → teste 178/**20**, teste_novo 2/**2**; R4 cal 239/5 → teste 146/**14**; R3, cópia e busca de trocas: nenhum limiar atinge o critério → abster sempre. A garantia de 95 % da cal **não se transfere** nem para o teste da mesma distribuição de moldes.
+
+### Portão de promoção (para abrir os 5 repositórios)
+
+| critério | situação |
+|---|---|
+| melhor que os baselines nas tarefas cegas | **não**: 0 % no cego e no teste_novo, contra 17,6 % / 24,6 % da busca de trocas |
+| zero falso "concluído" no conjunto de promoção | trivial: 0 no cego porque nada é concluído; após o limiar, 4–20 falsos aceitos no teste |
+| repetido em mais de uma semente | R1 e R2 se comportam igual (bom no conhecido, nulo no novo) — mas o que se repete é a falha |
+| propostas que aplicam, compilam e passam | não fora dos moldes: no cego 62 % das propostas de R1 têm sintaxe válida, quase todas reprovadas por **interface** (nome/parâmetros trocados pelos de um molde de treino) |
+| abstenção honesta fora do escopo | 6/6, mas sem mérito: abstém em tudo do cego |
+
+**O portão não passou. Os repositórios /home/zad/le, mk, ws, sf e sweduc não foram abertos.**
+
+### Conclusões
+1. Dentro das estruturas conhecidas (composições novas de moldes do treino) o gerador aprende de verdade: 42–49 % no teste contra 26 % do melhor baseline e 0 % dos pesos aleatórios. Fora delas — moldes novos ou pedidos escritos à mão — **zero**. É reconhecimento de molde, não programação.
+2. O pré-treino na stdlib acelera o início (dev 7,5 % vs 4,2 % no passo 250) mas não muda o resultado final (R1 48,9 % vs R3 40,6 % vs R4 44,4 %, intervalos sobrepostos). O mecanismo de cópia também não separa.
+3. A seleção por dev **não podia** detectar isso: o dev tem só moldes conhecidos. Esse foi um defeito do protocolo — o critério de seleção media a coisa errada.
+4. A calibração com confiança por consenso de amostras falha sob mudança de distribuição (cal → teste), como no E2.
+
+### O que mudar antes de repetir (decidido sem olhar soluções do cego; novo cego obrigatório)
+- **Dev com moldes reservados** (`dev_novo`): reservar moldes inteiros para seleção e ajuste, distintos dos de `teste_novo`; selecionar checkpoint e hiperparâmetros por resolvidas em `dev_novo`, não no dev de composições.
+- **Dados**: muitos mais moldes com nomes, parâmetros e redação variados (o treino tem poucas famílias, e a perda de dev subindo mostra decoração); embaralhar nomes de função/parâmetros com mais força para que a cópia da assinatura do pedido seja obrigatória.
+- **Objetivo**: perda auxiliar de cópia da assinatura e, nos reparos, gerar só a edição (diff) em vez da função inteira.
+- **Geração**: forçar o cabeçalho `def nome(params):` a partir do pedido/código (restrição de decodificação), eliminando a falha de interface.
+- Depois: novo `teste_novo` com outros moldes e **novo conjunto cego escrito à mão** — o cego de 2026-11-29 já foi usado e não pode servir de promoção.
+- Limite honesto: com 6 M parâmetros e ~3 M tokens de pré-treino, mesmo com essas correções o esperado é generalização estreita; não há base para chamar o modelo de programador.

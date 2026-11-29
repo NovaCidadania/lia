@@ -137,3 +137,47 @@ class Gerador(nn.Module):
             if self.config["copia"]:
                 chaves = torch.cat([chaves, self.ck(u)[None]], 0)
         return out
+
+    @torch.no_grad()
+    def gerar_lote(self, ids, temperaturas, max_novos, parar=(), top_k=0, gerador_rng=None, prefixo_bidirecional=True):
+        """várias continuações do MESMO contexto em paralelo (uma linha por temperatura; 0 = guloso). O contexto é processado uma vez e o
+        cache é replicado. -> lista de (tokens, soma do log-prob, n_tokens). Linhas que já pararam continuam no lote, mas são ignoradas."""
+        self.eval()
+        ctx = self.config["contexto"]; ids = list(ids[-ctx:]); B = len(temperaturas)
+        caches = [dict() for _ in self.blocos]
+        pf = torch.tensor([len(ids)]) if prefixo_bidirecional else None
+        h = self._oculto(torch.tensor([ids]), pf, caches)[0]
+        for c in caches:
+            c["k"], c["v"] = c["k"].expand(B, -1, -1, -1).contiguous(), c["v"].expand(B, -1, -1, -1).contiguous()
+        copia = self.config["copia"]
+        chaves = self.ck(h)[None].expand(B, -1, -1) if copia else None
+        src = torch.tensor([ids]).expand(B, -1)
+        u = h[-1][None].expand(B, -1)
+        temps = torch.tensor([float(t) for t in temperaturas])
+        outs = [[] for _ in range(B)]; lp = [0.0] * B; vivo = [True] * B
+        for passo in range(max_novos):
+            p = torch.softmax(u @ self.tok.weight.T, -1)
+            if copia:
+                a = torch.softmax((chaves @ self.cq(u)[:, :, None]).squeeze(-1) / math.sqrt(u.shape[-1]), -1)
+                g = torch.sigmoid(self.cg(u))
+                p = g * p + (1 - g) * torch.zeros_like(p).scatter_add_(1, src, a)
+            lg = torch.log(p + 1e-12)
+            esc = lg.argmax(-1)
+            amostra = temps > 0
+            if amostra.any():
+                l2 = lg[amostra] / temps[amostra][:, None]
+                if top_k:
+                    v, _ = l2.topk(top_k, -1); l2 = l2.masked_fill(l2 < v[:, -1:], float("-inf"))
+                esc[amostra] = torch.multinomial(torch.softmax(l2, -1), 1, generator=gerador_rng).squeeze(-1)
+            for b in range(B):
+                if vivo[b]:
+                    t = int(esc[b]); outs[b].append(t); lp[b] += float(lg[b, t])
+                    if t in parar:
+                        vivo[b] = False
+            if not any(vivo) or src.shape[1] + 1 >= ctx:
+                break
+            src = torch.cat([src, esc[:, None]], 1)
+            u = self._oculto(esc[:, None], None, caches, desloc=src.shape[1] - 1)[:, -1]
+            if copia:
+                chaves = torch.cat([chaves, self.ck(u)[:, None]], 1)
+        return [(o, l, len(o)) for o, l in zip(outs, lp)]
