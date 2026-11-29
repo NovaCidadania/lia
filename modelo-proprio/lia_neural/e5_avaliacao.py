@@ -56,7 +56,7 @@ def verificar_fonte(t, src, cache):
 def verificar(t, texto, cache):
     if texto == "<nao_sei>":
         return {"nao_sei": True, "concluido": False, "resolvido": False, "patch_valido": False, "motivo": "nao_sei"}
-    src, mot = P.aplicar_edicao(t["fonte"], texto)
+    src, mot = (P.aplicar_patch_conteudo if t.get("formato") == "conteudo" else P.aplicar_edicao)(t["fonte"], texto)
     if src is None:
         return {"nao_sei": False, "concluido": False, "resolvido": False, "patch_valido": False, "motivo": mot, "norm": texto}
     return verificar_fonte(t, src, cache)
@@ -157,3 +157,47 @@ def resumo(rs):
     res["familias"] = len(fams)
     res["familias_com_alguma_resolvida"] = sum(1 for v in fams.values() if v[1])
     return res
+
+
+# ------------------------------------------------------------------ agente (runtime + workers): avaliação com o oráculo DEPOIS da decisão
+def oraculo(t, src):
+    todos = t["visivel"] + t["oculto"]
+    out = SB.executar([src], t["nome"], [c[0] for c in todos])[0]
+    return out is not None and all(o == c[1] for o, c in zip(out, todos))
+
+
+def avaliar_agente(tarefas, sistema, priorizar, dir_estado=None, log=print, orcamento=None):
+    from . import agente_runtime as R
+    orc = R.ORCAMENTO if orcamento is None else orcamento
+    out = []
+    for i, t in enumerate(tarefas):
+        d = R.resolver(t, sistema, priorizar, dir_estado, orcamento=orc)
+        ok = oraculo(t, d["fonte"]) if d["decisao"] != "abstem" else False
+        sol = t["tipo"] != "nao_sei"
+        out.append({"id": t["id"], "tipo": t["tipo"], "familia": t["familia"], "construcoes": t["construcoes"], "decisao": d["decisao"],
+                    "motivo": d["motivo"], "origem": d.get("origem"), "oraculo_ok": ok, "tentativas": d["tentativas"], "invalidos": d["invalidos"],
+                    "resolvido": sol and d["decisao"] == "verificada" and ok,
+                    "falso_concluido": d["decisao"] == "verificada" and not ok,
+                    "visiveis_e_oraculo_ok": d["decisao"] != "abstem" and ok and sol,
+                    "alvo_ambiguo": t.get("alvo_ambiguo", False), "segundos": d["segundos"]})
+        if (i + 1) % 100 == 0:
+            log("  %d/%d" % (i + 1, len(tarefas)))
+    return out
+
+
+def resumo_agente(rs):
+    sol = [r for r in rs if r["tipo"] != "nao_sei"]; ns = [r for r in rs if r["tipo"] == "nao_sei"]
+    ver = [r for r in rs if r["decisao"] == "verificada"]; vis = [r for r in rs if r["decisao"] != "abstem"]
+    k = sum(r["resolvido"] for r in sol)
+    tent = sum(r["tentativas"] for r in rs)
+    return {"n": len(rs), "n_solucionaveis": len(sol), "resolvidas": k, "resolvidas_pct": round(100.0 * k / max(1, len(sol)), 2),
+            "intervalo_resolvidas_wilson95": A._wilson(k, len(sol)),
+            "verificadas": len(ver), "cobertura": round(len(ver) / max(1, len(rs)), 4), "falsos_concluido": sum(r["falso_concluido"] for r in rs),
+            "precisao_verificadas": round(sum(not r["falso_concluido"] for r in ver) / len(ver), 4) if ver else None,
+            "so_visiveis_passaram": len(vis), "so_visiveis_corretos": sum(r["oraculo_ok"] for r in vis),
+            "se_visiveis_bastassem": {"resolvidas": sum(r["visiveis_e_oraculo_ok"] for r in sol), "falsos": sum(1 for r in vis if not r["oraculo_ok"])},
+            "retidas_por_ambiguidade": sum(r["motivo"] == "ambigua" for r in rs), "retidas_por_erro_novo": sum(r["motivo"] == "erro_novo_na_fronteira" for r in rs),
+            "abstencao_fora_do_escopo": "%d/%d" % (sum(r["decisao"] != "verificada" for r in ns), len(ns)),
+            "patches_invalidos_pct": round(100.0 * sum(r["invalidos"] for r in rs) / max(1, tent), 2), "tentativas_media": round(tent / max(1, len(rs)), 2),
+            "origem_das_verificadas": {o: sum(1 for r in ver if r["origem"] == o) for o in sorted({r["origem"] for r in ver if r["origem"]})},
+            "segundos_por_tarefa": round(sum(r["segundos"] for r in rs) / max(1, len(rs)), 2)}

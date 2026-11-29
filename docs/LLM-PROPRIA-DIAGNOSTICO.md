@@ -352,3 +352,49 @@ O que o piloto mostra:
 2. **Modelo como ordenador de candidatos**: pontuar as edições da busca exaustiva pela log-verossimilhança do modelo e testar na ordem; comparar com a exaustiva_5 no mesmo orçamento. É a forma de o modelo agregar valor sobre a enumeração.
 3. **Mais evidência no runtime**: 5 testes visíveis deixam a exaustiva concluir 60 consertos falsos; gerar testes extras de propriedade/fronteira a partir da própria entrada antes de concluir.
 4. Rodar o piloto de novo (≤ 50 min por configuração, lr com decaimento dentro do orçamento: ~1200 passos) e aplicar o mesmo critério pré-registrado.
+
+## 13. E5 · iteração 2: runtime determinístico com workers; modelo só gera ou ordena (pré-registro, 2026-11-29, antes de avaliar)
+
+Decisão de arquitetura: contexto, orquestrador e workers como **runtime determinístico e ferramentas**, não como vários modelos debatendo. O modelo pequeno só sugere; ferramentas geram candidatos e verificam; o runtime controla estado, permissões e evidência. Nada aqui demonstra proficiência em programação.
+
+### Peças (`lia_neural/agente_runtime.py`)
+- **Patch localizado pelo conteúdo** (`e5_programas.aplicar_patch_conteudo`): `- linha antiga` ⏎ `+ linha nova`; o runtime acha o texto exato (indentação ignorada e preservada) e recusa linha ausente, **ambígua** (mais de uma igual) e a linha 1. Conjunto `e5b-dados-s1` (hash `daeb4dd9…`) = mesmas tarefas de treino/dev_comp/dev_novo do `e5-dados-s1`, código sem numeração; cal e teste não foram convertidos nem abertos. 7 das 400 tarefas do dev_novo têm a linha-alvo duplicada: o formato não as expressa (contam contra o modelo).
+- **Workers** (funções puras, só os dados necessários, resultado com evidência): `w_contexto` (fonte, interface, visíveis; tipos inferidos dos exemplos), `w_enumerar` (todas as mudanças de um token no corpo, posição exata), `w_testar` (sandbox, visíveis), `w_verificar` (fronteira + ambiguidade). Nenhum vê os testes ocultos.
+- **Orquestrador com estado persistente**: um JSON por tarefa com critérios, o que foi lido, candidatos tentados, comandos (worker + hash da entrada + evidência), aprovações de transição, resultado e próximo passo; escrita atômica; tarefa concluída é retomada do arquivo. Transições fora de `contexto → enumerar → priorizar → testar → verificar → relatar` são recusadas e registradas.
+- **Sem conclusão prematura**: o runtime relata `so_visiveis` quando os visíveis passam mas falta evidência, e `verificada` só quando, além disso, (a) o patch não cria erro em 12 entradas de fronteira onde o original não dava erro, e (b) nenhum dos 20 primeiros candidatos do próprio sistema que também passa nos visíveis responde diferente nas entradas de fronteira. "Concluído" = `verificada`.
+- Uma chamada de modelo por tarefa, no máximo (geração em lote e/ou pontuação dos candidatos); nenhum debate entre modelos.
+
+### Sistemas comparados no dev_novo (orçamento de 5 tentativas; a mesma verificação para todos)
+`exaustiva_5` (enumeração em ordem de fonte), `exaustiva` (todas, referência), `Q:gera` (modelo escreve 5 patches), `Q:ordena` (modelo ordena a enumeração pela log-verossimilhança do patch), `Q:combinado` (patches gerados válidos primeiro, depois a enumeração ordenada). Q1 e Q2 = mesmo treino (pré-treino stdlib, formato por conteúdo, 1200 passos, lr 3e-4 com decaimento, ≤ 50 min) com sementes 1 e 2; checkpoint escolhido só pelo dev_novo.
+
+### Portão para treino longo (todos, no dev_novo, para o sistema combinado)
+1. resolvidas (verificadas e aprovadas pelo oráculo) acima da `exaustiva_5`;
+2. patches inválidos < 20 % das tentativas;
+3. falsos "concluído" ≤ os da `exaustiva_5`;
+4. 1–3 valem para as duas sementes.
+Se falhar: manter a busca determinística como ferramenta, investigar formato de patch ou dados; não aumentar o modelo nem introduzir debate entre modelos.
+
+### Resultado (dev_novo, 400 tarefas, 362 solucionáveis; orçamento 5; a mesma verificação para todos)
+Checkpoints: Q1 `e5b-Q1-pt-s1/melhor.pt` sha256 `4cbbc2dc…`, Q2 `e5b-Q2-pt-s2/melhor.pt` sha256 `df46b7e6…`; dados `daeb4dd9…`. Cal, teste e cego não foram abertos.
+
+| sistema | resolvidas (verificadas + oráculo) | IC Wilson 95 % | falsos "concluído" | se bastassem os visíveis: resolvidas / falsos | retidas por ambiguidade | patches inválidos | s/tarefa | RSS |
+|---|---|---|---|---|---|---|---|---|
+| exaustiva_5 | 17,7 % (64) | 14,1–21,9 | 5 | 73 / 12 | 14 | 0 % | 0,11 | 313 MB |
+| exaustiva (todas, ~96 tent.) | 65,8 % | 60,7–70,4 | 7 | 282 / 60 | 95 | 0 % | 3,1 | 314 MB |
+| Q1:gera | 2,8 % | 1,5–5,0 | 0 | 10 / 0 | 0 | 97,6 % | 0,61 | 498 MB |
+| Q2:gera | 3,0 % | 1,7–5,4 | 0 | 11 / 0 | 0 | 96,8 % | 0,75 | 489 MB |
+| **Q1:combinado** | 7,2 % | 4,9–10,3 | 2 | 35 / 2 | 9 | 82,4 % | 6,1 | 805 MB |
+| **Q2:combinado** | 7,2 % | 4,9–10,3 | 2 | 31 / 2 | 5 | 88,5 % | 9,1 | 799 MB |
+| Q1:ordena | 25,7 % (93) | 21,5–30,4 | 2 | 109 / 12 | 25 | 0 % | 6,2 | 780 MB |
+| Q2:ordena | 24,0 % (87) | 19,9–28,7 | 5 | 102 / 13 | 23 | 0 % | 11,1 | 799 MB |
+| controle sem rede `freq_treino` (pós-hoc) | **30,4 % (110)** | 25,9–35,3 | 2 | — | 26 | 0 % | 0,10 | 393 MB |
+
+dev_comp (só baselines): exaustiva_5 18,4 %, exaustiva 62,4 %, 3 e 7 falsos. Fora do escopo (38 tarefas `nao_sei`): abstenção 30–38/38 em todos os sistemas com orçamento 5; a exaustiva conclui 13 delas.
+
+**Portão pré-registrado (sistema combinado): NÃO PASSA.** (1) 7,2 % < 17,7 % da exaustiva_5 nas duas sementes; (2) 82–88 % de patches inválidos (≥ 20 %); (3) falsos 2 ≤ 5 — único item atendido. Causa: o modelo não copia linhas do código que vê (inventa nomes do treino, `linha_ausente`), então os 4–5 patches gerados gastam o orçamento antes da enumeração.
+
+**Observação pós-hoc (não é o portão):** `Q:ordena` passa nos três critérios nas duas sementes (Q1 93 vs 64 resolvidas, McNemar exato pareado: 38 só-Q1 vs 9 só-exaustiva_5, p < 0,0001; Q2 33 vs 10, p = 0,0006). Para isolar o benefício da rede, um **controle sem rede** foi rodado depois: ordenar a enumeração pela taxa de acerto do tipo de mudança (classe do token antigo/novo, operador, delta numérico limitado, palavra-chave da linha; 212 chaves contadas em 7 294 tarefas do treino, 7 s de "treino", suavização (acertos+0,5)/(n+5), empate em ordem de fonte). Resultado: 30,4 %, igual ou melhor que a rede (freq vs Q1:ordena 50 vs 33, p = 0,078; vs Q2:ordena 47 vs 24, p = 0,009), 60× mais rápido e com metade da RAM. Ou seja, o ganho da ordenação pela rede é explicado por um prior de frequência de mutações; não há evidência de benefício específico do modelo. Ressalva: o controle foi desenhado depois de ver os resultados (no dev_novo, sem cal/teste); precisa ser repetido em avaliação nova antes de qualquer afirmação.
+
+Verificação além dos visíveis: em todos os sistemas os falsos "concluído" caíram de 12–13 (só visíveis) para 2–5 com fronteira + ambiguidade, ao custo de reter ~20 % dos acertos (ex.: exaustiva 282 → 256 resolvidas; 60 → 7 falsos).
+
+Decisão: sem treino longo, sem modelo maior, sem debate entre modelos. A busca determinística + verificação fica como ferramenta; o prior de frequência é o priorizador padrão candidato. Próximo passo sugerido: formato de patch que não exija copiar texto (o modelo escolhe entre candidatos enumerados — já é o `ordena` — ou aponta posição + operador), e dados em que a mudança correta não seja previsível só pelo tipo de mutação, para que um modelo tenha algo a acrescentar ao prior.

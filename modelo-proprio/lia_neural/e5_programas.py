@@ -442,3 +442,42 @@ def sem_vazamento(ds):
             if ref[a] & ref[b]:
                 erros.append("referências %s/%s: %d" % (a, b, len(ref[a] & ref[b])))
     return erros
+
+
+# ------------------------------------------------------------------ formato de patch localizado pelo CONTEÚDO (iteração 2 do E5)
+# O piloto 1 mostrou que `N|linha` obriga o modelo a contar linhas: 47 % das propostas eram inválidas (conteúdo de uma linha com o número
+# de outra). Aqui o modelo copia a linha que quer trocar e escreve a nova; o runtime acha o texto EXATO (ignorando indentação).
+def aplicar_patch_conteudo(src, texto):
+    """'- antiga\\n+ nova' → (novo fonte, None) ou (None, motivo). Recusa linha ausente, ambígua (mais de uma igual) e a linha 1 (interface)."""
+    m = re.match(r"^- (.*)\n\+ (.*)$", texto.strip("\n"))
+    if not m:
+        return None, "formato"
+    antiga, nova = m.group(1).strip(), m.group(2).strip()
+    ls = src.rstrip("\n").split("\n")
+    idx = [i for i, l in enumerate(ls) if l.strip() == antiga]
+    if not idx:
+        return None, "linha_ausente"
+    if len(idx) > 1:
+        return None, "linha_ambigua"
+    i = idx[0]
+    if i == 0:
+        return None, "interface"
+    if nova == antiga:
+        return None, "nao_mudou"
+    ls[i] = ls[i][:len(ls[i]) - len(ls[i].lstrip())] + nova
+    return "\n".join(ls) + "\n", None
+
+
+def texto_patch(src, n_linha, nova):
+    return "- %s\n+ %s" % (src.split("\n")[n_linha - 1].strip(), nova.strip())
+
+
+def para_conteudo(t):
+    """mesma tarefa no formato novo: o código aparece sem numeração e o alvo é o patch por conteúdo. Alvo ambíguo (a linha a trocar
+    tem gêmea idêntica) fica marcado: o formato não consegue expressá-lo e a tarefa conta como não resolvível pelo modelo."""
+    u = dict(t, codigo=t["fonte"], formato="conteudo")
+    if t["alvo"] != "<nao_sei>":
+        n, nova = t["alvo"].split("|", 1)
+        u["alvo"] = texto_patch(t["fonte"], int(n), nova)
+        u["alvo_ambiguo"] = aplicar_patch_conteudo(t["fonte"], u["alvo"])[1] == "linha_ambigua"
+    return u

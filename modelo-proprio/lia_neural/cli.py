@@ -94,6 +94,13 @@ def main(argv=None):
     e5a = sub.add_parser("e5-avaliar"); e5a.add_argument("--dados", required=True); e5a.add_argument("--modelo", action="append", default=[], help="nome=caminho.pt")
     e5a.add_argument("--aleatorio-como"); e5a.add_argument("--particoes", default="dev_novo,dev_comp"); e5a.add_argument("--baselines", action="store_true")
     e5a.add_argument("--saida", required=True); e5a.add_argument("--threads", type=int); e5a.add_argument("--n", type=int)
+    e5c = sub.add_parser("e5-conteudo", help="E5 iteração 2: converte treino/dev para o patch localizado pelo conteúdo (cal/teste não são tocados)")
+    e5c.add_argument("--de", required=True); e5c.add_argument("--saida", required=True)
+    e5g = sub.add_parser("e5-agente", help="E5 iteração 2: runtime + workers + estado persistente; modelo só gera/ordena candidatos")
+    e5g.add_argument("--dados", required=True); e5g.add_argument("--modelo", action="append", default=[], help="nome=caminho.pt")
+    e5g.add_argument("--sistemas", default="exaustiva_5,exaustiva"); e5g.add_argument("--particoes", default="dev_novo,dev_comp")
+    e5g.add_argument("--estado", required=True, help="diretório do estado persistente por tarefa"); e5g.add_argument("--saida", required=True)
+    e5g.add_argument("--threads", type=int); e5g.add_argument("--n", type=int)
     e4t = sub.add_parser("e4-treinar"); e4t.add_argument("--dados", required=True); e4t.add_argument("--saida", required=True)
     e4t.add_argument("--tarefas", choices=["e4", "e5"], default="e4", help="e5: avalia edições de uma linha e seleciona por dev_novo")
     e4t.add_argument("--init", help="checkpoint pré-treinado (omitir = pesos aleatórios)"); e4t.add_argument("--corpus", help="corpus do pré-treino (tokenizador) se --init omitido")
@@ -245,6 +252,59 @@ def main(argv=None):
                 print(json.dumps({k: res[k] for k in ("resolvidas", "n_solucionaveis", "resolvidas_pct", "intervalo_resolvidas_wilson95", "falsos_concluido",
                                                       "abstencao_fora_do_escopo", "guloso_resolvidas_pct", "patches_invalidos_pct", "tentativas_media",
                                                       "segundos_por_tarefa")}, ensure_ascii=False), flush=True)
+                json.dump(rel, open(r.saida, "w"), ensure_ascii=False, indent=1)
+        return 0
+    if r.cmd == "e5-conteudo":
+        from . import e5_programas as P
+        man0 = json.load(open(os.path.join(r.de, "manifesto.json")))
+        ds = {}
+        for k in ("treino", "dev_comp", "dev_novo"):
+            v = [json.loads(l) for l in open(os.path.join(r.de, k + ".jsonl"))]
+            if P.hash_part(v) != man0["particoes"][k]["hash"]:
+                raise SystemExit("partição %s não confere" % k)
+            ds[k] = [P.para_conteudo(t) for t in v]
+        man = {"versao": P.VERSAO + "+conteudo", "de": os.path.abspath(r.de), "hash_origem": man0["hash_conjunto"], "particoes": {}}
+        for k, v in ds.items():
+            man["particoes"][k] = {"n": len(v), "hash": P.hash_part(v), "alvo_ambiguo": sum(t.get("alvo_ambiguo", False) for t in v)}
+        man["hash_conjunto"] = hashlib.sha256(json.dumps(man["particoes"], sort_keys=True).encode()).hexdigest()
+        _grava_dados(r.saida, ds, man)
+        print(json.dumps(man["particoes"])); print("hash_conjunto", man["hash_conjunto"])
+        return 0
+    if r.cmd == "e5-agente":
+        import torch as _t
+        from . import agente_runtime as R, e4_treino as E4T, e5_avaliacao as EA, gerador_treino as GT
+        if r.threads:
+            _t.set_num_threads(r.threads)
+        parts = r.particoes.split(",")
+        if any(p in ("cal", "teste") for p in parts):
+            raise SystemExit("cal/teste não são consultados nesta rodada")
+        ds, man = E4T.carregar_tarefas(r.dados, parts)
+        modelos = {}
+        for spec in r.modelo:
+            nome, cam = spec.split("=", 1)
+            m, d = GT.carregar(cam)
+            modelos[nome] = (m, {"checkpoint": os.path.abspath(cam), "sha256": hashlib.sha256(open(cam, "rb").read()).hexdigest(), "passo": d["passo"]})
+        rel = {"dados": man["hash_conjunto"], "runtime": R.VERSAO, "orcamento": R.ORCAMENTO, "pool_verificacao": R.POOL_VERIFICACAO, "sistemas": {}}
+        for sis in r.sistemas.split(","):
+            # sistema = exaustiva_5 | exaustiva | <modelo>:gera | <modelo>:ordena | <modelo>:combinado
+            if sis in ("exaustiva_5", "exaustiva"):
+                prio, meta, orc = R.ordem_fonte, {}, (None if sis == "exaustiva" else R.ORCAMENTO)
+            else:
+                nm, modo = sis.split(":")
+                m, meta = modelos[nm]
+                prio = R.ordem_modelo(m, gerar=modo in ("gera", "combinado"), ordenar=modo in ("ordena", "combinado")); orc = R.ORCAMENTO
+            dest = os.path.join(r.estado, sis.replace(":", "_")); os.makedirs(dest, exist_ok=True)
+            rel["sistemas"][sis] = {"meta": meta, "particoes": {}}
+            for p in parts:
+                ts = ds[p][:r.n] if r.n else ds[p]
+                print("==", sis, p, len(ts), flush=True); t0 = time.time()
+                rs = EA.avaliar_agente(ts, sis.replace(":", "_"), prio, dest, log=lambda x: print(x, flush=True), orcamento=orc or 0)
+                res = EA.resumo_agente(rs); res["segundos_total"] = round(time.time() - t0, 1)
+                res["rss_mb"] = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024)
+                rel["sistemas"][sis]["particoes"][p] = {"resumo": res, "resultados": rs}
+                print(json.dumps({k: res[k] for k in ("resolvidas_pct", "intervalo_resolvidas_wilson95", "verificadas", "falsos_concluido", "so_visiveis_passaram",
+                                                      "se_visiveis_bastassem", "retidas_por_ambiguidade", "abstencao_fora_do_escopo", "patches_invalidos_pct",
+                                                      "tentativas_media", "segundos_por_tarefa", "rss_mb")}, ensure_ascii=False), flush=True)
                 json.dump(rel, open(r.saida, "w"), ensure_ascii=False, indent=1)
         return 0
     if r.cmd == "e4-treinar":

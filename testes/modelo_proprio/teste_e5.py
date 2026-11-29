@@ -6,7 +6,7 @@ warnings.filterwarnings("ignore")
 RAIZ = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(RAIZ, "modelo-proprio"))
 import torch  # noqa: E402,F401
-from lia_neural import e4_treino as E4T, e5_avaliacao as E, e5_programas as P, gerador_modelo as G  # noqa: E402
+from lia_neural import agente_runtime as R, e4_treino as E4T, e5_avaliacao as E, e5_programas as P, gerador_modelo as G  # noqa: E402
 from lia_neural.bpe import BPE  # noqa: E402
 
 falhas = total = 0
@@ -66,6 +66,44 @@ def teste_baselines():
     checar(all(x["decisao"] == "abstem" for x in rs), "cópia da entrada nunca conclui (código com defeito falha nos visíveis)")
 
 
+def teste_patch_conteudo():
+    src = "def f(a):\n    x = a\n    if x > 2:\n        x += 1\n    x += 1\n    return x\n"
+    novo, m = P.aplicar_patch_conteudo(src, "- if x > 2:\n+ if x >= 2:")
+    checar(m is None and novo == src.replace("x > 2", "x >= 2"), "patch por conteúdo: acha a linha exata e mantém a indentação")
+    checar(P.aplicar_patch_conteudo(src, "- x += 1\n+ x += 2")[1] == "linha_ambigua", "linha repetida é ambígua e recusada")
+    checar(P.aplicar_patch_conteudo(src, "- y = 3\n+ y = 4")[1] == "linha_ausente", "linha inexistente é recusada")
+    checar(P.aplicar_patch_conteudo(src, "- def f(a):\n+ def f(b):")[1] == "interface", "a interface (linha 1) é intocável")
+    ts = [P.para_conteudo(t) for t in DS["dev_novo"] if t["tipo"] == "reparar"]
+    checar(all(E.verificar(t, t["alvo"], {})["resolvido"] for t in ts if not t["alvo_ambiguo"]), "no formato novo, todo alvo não ambíguo é resolvido")
+
+
+def teste_runtime():
+    import tempfile as tf
+    t = P.para_conteudo([t for t in DS["dev_novo"] if t["tipo"] == "reparar"][0])
+    d = tf.mkdtemp()
+    try:
+        r1 = R.resolver(t, "exaustiva", R.ordem_fonte, d, orcamento=0)
+        est = json.load(open(os.path.join(d, "exaustiva__%s.json" % t["id"])))
+        checar(est["fase"] == "relatar" and est["resultado"] == r1 and [c["worker"] for c in est["comandos"]][:4] == ["w_contexto", "w_enumerar", "exaustiva", "w_testar"],
+               "estado persistente registra workers, evidência e resultado", [c["worker"] for c in est["comandos"]])
+        chamado = []
+        r2 = R.resolver(t, "exaustiva", lambda c, x: chamado.append(1) or (x, {}), d, orcamento=0)
+        checar(r2 == r1 and not chamado, "tarefa já resolvida é retomada do estado, sem refazer passos")
+        st = R.Estado(None, "x", "s")
+        try:
+            st.passo("testar", "w", None, {}); ok = False
+        except RuntimeError:
+            ok = True
+        checar(ok and st.d["aprovacoes"][-1]["aprovado"] is False, "o runtime recusa transição não permitida (inicio → testar)")
+    finally:
+        shutil.rmtree(d)
+    ctx = {"fonte": "def f(a):\n    return a + 1\n", "nome": "f", "params": ["a"], "tipos": ["i"], "visivel": [[[0], "1"]]}
+    ok, ev = R.w_verificar(ctx, "def f(a):\n    return a + 1\n", ["def f(a):\n    return a * 2 + 1\n"], "s")
+    checar(not ok and ev["motivo"] == "ambigua", "rival que passa nos visíveis e discorda na fronteira impede 'verificada'")
+    ok, ev = R.w_verificar(ctx, "def f(a):\n    return a + 1\n", ["def f(a):\n    return a + 2\n"], "s")
+    checar(ok, "rival que falha nos visíveis não conta como ambiguidade")
+
+
 def teste_treino_curto():
     tmp = tempfile.mkdtemp()
     try:
@@ -91,7 +129,7 @@ def teste_treino_curto():
 
 
 if __name__ == "__main__":
-    for f in (teste_gerador, teste_edicao, teste_baselines, teste_treino_curto):
+    for f in (teste_gerador, teste_edicao, teste_patch_conteudo, teste_runtime, teste_baselines, teste_treino_curto):
         f()
     print("\n%d testes, %d falhas" % (total, falhas))
     sys.exit(1 if falhas else 0)
