@@ -2,7 +2,12 @@
 seleção; só para o relatório final. Regras de negócio simples, várias com estruturas que o gerador sintético NÃO tem.
 Cada tarefa: tipo, nome, params, pedido, codigo (o que o modelo vê), ref (solução de referência, NUNCA mostrada ao modelo),
 vis (entradas visíveis), ocu (entradas ocultas). Os esperados são calculados executando `ref`. Para 'modificar', `ocu` inclui casos em
-que o comportamento antigo deve ser preservado (regressão)."""
+que o comportamento antigo deve ser preservado (regressão).
+
+CONSUMIDO em 2026-11-29: avaliado com os modelos E4 R1–R4 (todos 0 %). Serve só para reproduzir aquele relatório; NÃO pode promover
+nenhum modelo futuro (evidência congelada em ~/.lia/modelo-proprio/e4-evidencia/CONGELADO.json)."""
+
+CONSUMIDO = "2026-11-29"
 
 C = []
 

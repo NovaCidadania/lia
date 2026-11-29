@@ -301,3 +301,54 @@ Tempo ≈ 1–1,4 s por tarefa (5 propostas + sandbox), RSS da avaliação ≈ 0
 - **Geração**: forçar o cabeçalho `def nome(params):` a partir do pedido/código (restrição de decodificação), eliminando a falha de interface.
 - Depois: novo `teste_novo` com outros moldes e **novo conjunto cego escrito à mão** — o cego de 2026-11-29 já foi usado e não pode servir de promoção.
 - Limite honesto: com 6 M parâmetros e ~3 M tokens de pré-treino, mesmo com essas correções o esperado é generalização estreita; não há base para chamar o modelo de programador.
+
+## 12. E5 · avaliação e dados corrigidos; piloto curto (pré-registro escrito antes de treinar, 2026-11-29)
+
+### Evidência do E4 congelada
+`~/.lia/modelo-proprio/e4-evidencia/CONGELADO.json` (sha `47f5fb9c…`): 58 arquivos (dados, checkpoints, avaliações, logs) com sha256; diretórios em modo somente leitura. O cego do E4 (`e4_cego.py`) está marcado **CONSUMIDO**: o `e4-avaliar` avisa e grava `cego_consumido_em`; não serve para promover modelo nenhum.
+
+### O que mudou no desenho (`lia_neural/e5_programas.py`, `e5_avaliacao.py`)
+- **Tarefa reduzida**: reparo de **uma** mudança atômica (comparação, operador, constante arbitrária 0–10, variável trocada, and/or, `not`). Fora do escopo (8 %): duas mudanças em linhas diferentes.
+- **Sem moldes fixos**: programas gerados por uma gramática tipada (laços em lista/índice/range/texto, while, se/senão/elif, retorno antecipado, acumulador, lista de saída, break, atribuição), expressões e condições aleatórias, ordem dos operandos e estilo (indentação 2/4, espaços, parênteses) variados.
+- **Partição por família estrutural**: família = conjunto de construções + profundidade; famílias inteiras em treino 70 / **dev_novo** 10 / cal 10 / teste 10. `dev_comp` = programas novos de famílias do treino (só para medir a distância memorização × transferência). Checado automaticamente: famílias, nomes, esqueletos canônicos (nomes/constantes/estilo removidos) e referências não se repetem entre partições.
+- **Nomes e assinaturas** (função, parâmetros, variáveis) são pseudopalavras de conjuntos disjuntos por partição: o dev_novo só tem nomes que o treino nunca viu.
+- **Interface do runtime**: o modelo emite só `N|nova linha`; a linha 1 (`def`) é intocável e a indentação vem da linha original. Falha de interface deixa de ser possível por construção.
+- Testes: entradas sorteadas sem olhar o defeito; 5 visíveis (o runtime mostra a saída atual nos que falham) e 25 ocultos.
+- **Seleção de checkpoint e hiperparâmetros só pelo dev_novo.** cal e teste do E5 não são abertos no piloto.
+
+### Baselines no dev_novo (verificação de sanidade, 150 tarefas de um conjunto pequeno)
+cópia 0 %; trocas do E2 (≤ 60) 24,1 % (15 falsos); **busca exaustiva** de mudanças atômicas 78,8 % (23 falsos, 35 tentativas em média); exaustiva com orçamento 5 = 24,1 % (7 falsos). Para defeitos de um token, enumerar + testes visíveis já resolve muito; o valor possível de um modelo é **ordenar** (acertar em poucas tentativas) e errar menos. Os 5 testes visíveis deixam passar muitos falsos "concluído" — a regra do runtime precisa de mais evidência que a suíte visível.
+
+### Piloto (pré-registrado)
+- Uma semente; duas configurações (config s com cópia; inicialização pré-treinada vs aleatória); lr 3e-4 (do E4); no máximo 50 min cada; seleção por resolvidas gulosas em 200 tarefas do dev_novo.
+- Avaliação final do piloto: dev_novo (400) e dev_comp (300), 5 propostas, contra cópia, pesos aleatórios, trocas, exaustiva e exaustiva_5.
+- **Critério para seguir para rodadas longas** (todos): (1) resolvidas no dev_novo com 5 propostas acima da exaustiva_5 com intervalos de Wilson 95 % **sem sobreposição**; (2) patches inválidos < 20 % das propostas; (3) falsos "concluído" no dev_novo não acima dos da exaustiva_5. Se falhar: parar e corrigir dados/objetivo/geração com base no dev_novo; não rodar horas.
+
+### Resultado do piloto (2026-11-29) — critério NÃO atingido; rodadas longas não foram feitas
+Conjunto `e5-dados-s1` (hash `5da63a03…`; treino 40 000 em 777 famílias; dev_novo 400 em 58 famílias que o treino não tem; dev_comp 300). P1 = pré-treino stdlib, 1200 passos; P2 = aleatório, 900 passos; ambos cortados pelo limite de 50 min (≈ 2,3 s/passo com 2 em paralelo; a taxa de aprendizado não chegou a decair). sha `melhor.pt`: P1 `bfc58a83…2ccafa`, P2 `1d3c1e80…7f09bb`.
+
+| sistema | dev_novo resolvidas (362) | falsos "concluído" | patches inválidos | tentativas | dev_comp resolvidas (282) |
+|---|---|---|---|---|---|
+| cópia / pesos aleatórios | 0 % | 0 | 100 % | 1 / 5 | 0 % |
+| trocas do E2 (≤ 60) | 26,2 % | 36 | 0 % | 14,9 | 27,3 % |
+| busca exaustiva | **77,9 %** [73,3–81,9] | 60 | 0 % | 42,0 | 74,8 % |
+| exaustiva, orçamento 5 | **20,2 %** [16,4–24,6] | 12 | 0 % | 4,5 | 21,6 % |
+| P2 aleatório | 0,3 % | 0 | 96 % | 4,8 | 0,4 % |
+| **P1 pré-treino** | **7,5 %** [5,2–10,6] | **3** | **47 %** | 4,8 | 10,3 % [7,3–14,4] |
+
+Critério pré-registrado: (1) acima da exaustiva_5 sem sobreposição — **não** (7,5 % < 20,2 %); (2) patches inválidos < 20 % — **não** (47 %); (3) falsos ≤ exaustiva_5 — sim (3 vs 12). **Parado antes das rodadas longas.**
+
+O que o piloto mostra:
+- **Há transferência, mas o nível é baixo.** A distância entre famílias conhecidas e novas é pequena (dev_comp 10,3 % vs dev_novo 7,5 %, intervalos sobrepostos), ao contrário do E4 (48,9 % vs 0 %). A perda no dev_novo acompanha a de treino (0,99 vs 0,91) em vez de explodir.
+- **O pré-treino importa aqui**: P2 (aleatório) não aprendeu o formato em 900 passos (96 % inválidos).
+- **Quando conclui, o modelo quase sempre acerta** (27 resolvidas, 3 falsas: 90 %; exaustiva 82 %), mas conclui pouco.
+- **Patches inválidos são quase todos de indentação/bloco** (`expected an indented block`, `unexpected indent`): o modelo escreve o conteúdo de uma linha com o NÚMERO de outra (ex.: troca um `if …:` por uma atribuição). O formato `N|linha` exige que o modelo conte linhas, o que um decoder pequeno faz mal.
+- A busca exaustiva mostra que defeitos de um token são enumeráveis; o papel útil de um modelo pequeno aqui é ordenar candidatos, não competir sozinho.
+
+**Defeito de métrica corrigido**: `resolvidas_dev` (seleção de checkpoint, E4 e E5) contava a abstenção correta nas tarefas fora do escopo como resolvida; um modelo que só abstém marcava 9,5 % no dev_novo (é o platô de P2). Agora conta só as solucionáveis. No E4 o efeito era um deslocamento de ~5 % igual para todas as rodadas; os relatórios finais (resumo) sempre contaram só as solucionáveis.
+
+### Próxima iteração proposta (baseada só no dev_novo; não executada)
+1. **Formato da edição sem número de linha**: o modelo copia a linha original e escreve a nova (`linha antiga` ⏎ `linha nova`); o runtime localiza a linha por conteúdo (precisa ser única) e mantém a indentação. Aproveita o mecanismo de cópia e elimina a classe dominante de patch inválido.
+2. **Modelo como ordenador de candidatos**: pontuar as edições da busca exaustiva pela log-verossimilhança do modelo e testar na ordem; comparar com a exaustiva_5 no mesmo orçamento. É a forma de o modelo agregar valor sobre a enumeração.
+3. **Mais evidência no runtime**: 5 testes visíveis deixam a exaustiva concluir 60 consertos falsos; gerar testes extras de propriedade/fronteira a partir da própria entrada antes de concluir.
+4. Rodar o piloto de novo (≤ 50 min por configuração, lr com decaimento dentro do orçamento: ~1200 passos) e aplicar o mesmo critério pré-registrado.

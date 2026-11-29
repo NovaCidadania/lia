@@ -89,7 +89,13 @@ def main(argv=None):
     pa.add_argument("--tokens", type=int, default=120); pa.add_argument("--temperatura", type=float, default=0.0)
     e4d = sub.add_parser("e4-dados", help="E4: tarefas de função (criar/reparar/modificar/não sei) com divisão por estrutura")
     e4d.add_argument("--saida", required=True); e4d.add_argument("--semente", type=int, default=1); e4d.add_argument("--n-treino", type=int, default=60000)
+    e5d = sub.add_parser("e5-dados", help="E5: reparo de uma mudança em programas de gramática, famílias e nomes disjuntos por partição")
+    e5d.add_argument("--saida", required=True); e5d.add_argument("--semente", type=int, default=1); e5d.add_argument("--n-treino", type=int, default=40000)
+    e5a = sub.add_parser("e5-avaliar"); e5a.add_argument("--dados", required=True); e5a.add_argument("--modelo", action="append", default=[], help="nome=caminho.pt")
+    e5a.add_argument("--aleatorio-como"); e5a.add_argument("--particoes", default="dev_novo,dev_comp"); e5a.add_argument("--baselines", action="store_true")
+    e5a.add_argument("--saida", required=True); e5a.add_argument("--threads", type=int); e5a.add_argument("--n", type=int)
     e4t = sub.add_parser("e4-treinar"); e4t.add_argument("--dados", required=True); e4t.add_argument("--saida", required=True)
+    e4t.add_argument("--tarefas", choices=["e4", "e5"], default="e4", help="e5: avalia edições de uma linha e seleciona por dev_novo")
     e4t.add_argument("--init", help="checkpoint pré-treinado (omitir = pesos aleatórios)"); e4t.add_argument("--corpus", help="corpus do pré-treino (tokenizador) se --init omitido")
     e4t.add_argument("--sem-copia", action="store_true"); e4t.add_argument("--semente", type=int, default=1); e4t.add_argument("--passos", type=int, default=4000)
     e4t.add_argument("--lote", type=int, default=8); e4t.add_argument("--lr", type=float, default=3e-4); e4t.add_argument("--avaliar-cada", type=int, default=500)
@@ -191,9 +197,63 @@ def main(argv=None):
         _grava_dados(r.saida, ds, man)
         print(json.dumps({k: {x: v[x] for x in ("n", "tipos", "assinaturas", "moldes")} for k, v in man["particoes"].items()}, ensure_ascii=False)); print("hash_conjunto", man["hash_conjunto"])
         return 0
+    if r.cmd == "e5-dados":            # executa mutantes: mesmo teto de memória do E2
+        resource.setrlimit(resource.RLIMIT_AS, (6 << 30, 6 << 30))
+        from . import e5_programas as P
+        ds = P.gerar(r.semente, r.n_treino)
+        erros = P.sem_vazamento(ds)
+        if erros:
+            raise SystemExit("vazamento: " + "; ".join(erros))
+        man = {"versao": P.VERSAO, "semente": r.semente, "particoes": {}}
+        for k, v in ds.items():
+            man["particoes"][k] = {"n": len(v), "hash": P.hash_part(v), "familias": len({t["familia"] for t in v}), "nao_sei": sum(t["tipo"] == "nao_sei" for t in v)}
+        man["hash_conjunto"] = hashlib.sha256(json.dumps(man["particoes"], sort_keys=True).encode()).hexdigest()
+        _grava_dados(r.saida, ds, man)
+        print(json.dumps(man["particoes"], ensure_ascii=False)); print("hash_conjunto", man["hash_conjunto"])
+        return 0
+    if r.cmd == "e5-avaliar":
+        import torch as _t
+        from . import e4_treino as E4T, e5_avaliacao as EA, gerador_treino as GT, gerador_modelo as GM
+        if r.threads:
+            _t.set_num_threads(r.threads)
+        parts = r.particoes.split(",")
+        if any(p in ("cal", "teste") for p in parts):
+            print("AVISO: cal/teste do E5 só depois de congelar o método", flush=True)
+        ds, man = E4T.carregar_tarefas(r.dados, parts)
+        sistemas = {}
+        if r.baselines:
+            for b in EA.SISTEMAS_SEM_REDE:
+                sistemas[b] = (b, None, {})
+        for spec in r.modelo:
+            nome, cam = spec.split("=", 1)
+            m, d = GT.carregar(cam)
+            sistemas[nome] = ("modelo", m, {"checkpoint": os.path.abspath(cam), "sha256": hashlib.sha256(open(cam, "rb").read()).hexdigest(), "passo": d["passo"],
+                                            "parametros": m.n_parametros(), "extras": d.get("extras", {})})
+            if r.aleatorio_como == nome:
+                _t.manual_seed(12345); a = GM.Gerador(m.config); a.bpe = m.bpe
+                sistemas["aleatorio"] = ("modelo", a, {"semente_init": 12345})
+        rel = {"dados": man["hash_conjunto"], "particoes": parts, "sistemas": {}}
+        os.makedirs(os.path.dirname(os.path.abspath(r.saida)), exist_ok=True)
+        for nome, (tipo, m, meta) in sistemas.items():
+            rel["sistemas"][nome] = {"meta": meta, "particoes": {}}
+            for p in parts:
+                ts = ds[p][:r.n] if r.n else ds[p]
+                print("==", nome, p, len(ts), flush=True); t0 = time.time()
+                rs = EA.avaliar(ts, tipo, m, log=lambda x: print(x, flush=True))
+                res = EA.resumo(rs); res["segundos_total"] = round(time.time() - t0, 1); res["rss_mb"] = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024)
+                rel["sistemas"][nome]["particoes"][p] = {"resumo": res, "resultados": rs}
+                print(json.dumps({k: res[k] for k in ("resolvidas", "n_solucionaveis", "resolvidas_pct", "intervalo_resolvidas_wilson95", "falsos_concluido",
+                                                      "abstencao_fora_do_escopo", "guloso_resolvidas_pct", "patches_invalidos_pct", "tentativas_media",
+                                                      "segundos_por_tarefa")}, ensure_ascii=False), flush=True)
+                json.dump(rel, open(r.saida, "w"), ensure_ascii=False, indent=1)
+        return 0
     if r.cmd == "e4-treinar":
         from . import e4_treino as E4T
-        res = E4T.treinar(r.dados, r.saida, init=r.init, corpus=r.corpus, copia=not r.sem_copia, semente=r.semente, passos=r.passos, lote_tam=r.lote, lr=r.lr,
+        ext = {}
+        if r.tarefas == "e5":
+            from . import e5_avaliacao as E5A
+            ext = {"aval": E5A, "part_dev": "dev_novo"}
+        res = E4T.treinar(r.dados, r.saida, **ext, init=r.init, corpus=r.corpus, copia=not r.sem_copia, semente=r.semente, passos=r.passos, lote_tam=r.lote, lr=r.lr,
                           avaliar_cada=r.avaliar_cada, n_dev_gerar=r.n_dev_gerar, paciencia=r.paciencia, max_segundos=r.max_segundos, threads=r.threads,
                           log=lambda x: print(x, flush=True))
         print(json.dumps(res, ensure_ascii=False, default=str, indent=1))
@@ -206,6 +266,8 @@ def main(argv=None):
         parts = r.particoes.split(",")
         ds, man = E4T.carregar_tarefas(r.dados, [p for p in parts if p != "cego"])
         if "cego" in parts:
+            from .e4_cego import CONSUMIDO
+            print("AVISO: o cego do E4 foi CONSUMIDO em %s; o resultado não vale para promoção" % CONSUMIDO, flush=True)
             ds["cego"] = EA.tarefas_cego()
         sistemas = {}
         if r.baselines:
@@ -219,6 +281,8 @@ def main(argv=None):
                 _t.manual_seed(12345); a = GM.Gerador(m.config); a.bpe = m.bpe
                 sistemas["aleatorio"] = ("modelo", a, {"semente_init": 12345})
         rel = {"dados": man["hash_conjunto"], "particoes": parts, "sistemas": {}}
+        if "cego" in parts:
+            rel["cego_consumido_em"] = CONSUMIDO
         os.makedirs(os.path.dirname(os.path.abspath(r.saida)), exist_ok=True)
         for nome, (tipo, m, meta) in sistemas.items():
             rel["sistemas"][nome] = {"meta": meta, "particoes": {}}
