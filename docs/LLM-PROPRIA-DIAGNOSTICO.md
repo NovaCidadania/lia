@@ -499,3 +499,19 @@ Dev contrafactual (150 pares `mesmo_codigo`, postos completos sobre todos os can
   - o pedido pode precisar entrar de forma estruturada, como os exemplos de entrada e saída;
   - o sinal discriminante está nas saídas esperadas, que um verificador já consulta por execução, e não no texto.
 - teste_s3 e teste_s4 continuam intocados. Como nunca foram vistos por nenhum sistema, podem servir de teste a um experimento futuro com pré-registro próprio.
+
+## 16. E8: intenção estruturada entre o pedido e o ranking (pré-registro em `docs/avaliacao/E8.md`, 2026-11-30)
+
+- O pedido passa a ser convertido em campos verificados por esquema (operação, operandos, limite, alvo e exemplos). Um classificador de compatibilidade transforma a intenção em ordem de candidatos para o runtime v2. Intenção inválida resulta em abstenção, nunca em patch.
+- **Dev:** passou no portão nas duas sementes.
+- **Teste** (rodada única, protocolo `e8-protocolo-v1` congelado por hash): **não passou**.
+  - A linha de base de palavras-chave (K) superou o codificador neural (C).
+  - Resolvidas C − K: −5,3 pp nas duas sementes.
+  - usa_pedido C − K: −0,06 e −0,01.
+  - C1 teve 4 falsos "concluído", contra 0 da frequência.
+- **O que sobra** (capacidade estreita, não proficiência):
+  - Com operandos extraídos do texto, compatibilidade e verificador, a resolução sobe de ~28 % (frequência) para 62–71 %.
+  - usa_pedido sobe de ≈0,49 (E7) para 0,86–0,95.
+  - O ganho vem de localizar a linha pelos nomes citados, não de entender a operação: a exatidão da operação em combinações novas fica em 0,12–0,15 no teste.
+  - Com a intenção-ouro, o conserto fica em 1º em 97–99 % das tarefas, então o gargalo é a interpretação.
+- teste_s1 e teste_s2 do E8 estão consumidos. teste_s3 e teste_s4 do E7 continuam intocados.
