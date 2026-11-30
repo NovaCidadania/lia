@@ -460,3 +460,42 @@ Por construção nova (resolvidas fonte / freq / Q / exaustiva), nenhum padrão 
 **Limites do verificador** (medidos): falsos "concluído" ficaram em 0–2 com orçamento 5 e 2–4 na exaustiva, mas o custo é alto — na exaustiva, 275 tarefas passaram nos visíveis e só 210 foram `verificada` (59 retidas por ambiguidade). `verificada` usa 12 entradas de fronteira e rivais da própria enumeração; consertos fora da enumeração e defeitos que só aparecem fora dessas entradas não são vistos. Não é prova de correção.
 
 **Decisão.** Sem treino novo do prior neural, sem aumentar parâmetros. O prior de frequência fica como **baseline determinístico** do runtime (não é LLM). Para o modelo ter o que acrescentar, o sinal que falta é o uso do pedido: o próximo conjunto de treino precisaria de pares contrafactuais como os do E6 no treino (mesmo código, pedidos diferentes), e o critério de entrada passa a ser `usa_pedido` claramente acima de 0,5 no dev antes de qualquer comparação de resolvidas. Nada disto é evidência de proficiência em programação, nem autoriza os cinco repositórios.
+
+## 15. E7: ranking contrastivo com pares contrafactuais — o modelo aprende a relacionar o pedido à mudança? (pré-registro, 2026-11-29, antes do treino)
+
+Hipótese: o prior neural do E5/E6 ignora o pedido (usa_pedido ≈ 0,5) porque nada no treino o obrigava a usá-lo. Mesmo modelo e tamanho (6 M parâmetros, inicializado de Q1/Q2); o que muda é o **sinal**. A frequência continua sendo o priorizador padrão.
+
+- **Dados** (`e7_contrastivo.py`, CLI própria `e7_cli.py` — a `cli.py` e os módulos do E6 ficam intocados porque seus hashes estão no protocolo do E6):
+  - treino na gramática do E5, famílias do treino do E5: 8 blocos × (375 pares `mesmo_codigo` + 75 `mesmo_pedido` + 225 simples) = 9 000 tarefas;
+  - dev contrafactual com as famílias do dev_novo do E5: 150 pares `mesmo_codigo`, 40 `mesmo_pedido` e 60 simples;
+  - **balanceamento**: em cada programa, o defeito escolhido é aquele cujo conserto tem o par (tipo de mudança, terço do arquivo) menos usado até ali, para que frequência de operador e posição não revelem a resposta;
+  - **negativos**: o conserto do par (passa no código, falha no pedido), até 2 **difíceis** (passam nos visíveis, falham nos ocultos), até 2 dos 5 preferidos pela frequência e o resto aleatório (K = 6).
+- **Treino**: por pedido, entropia cruzada do softmax dos escores (soma da log-verossimilhança do patch — o mesmo escore que o runtime usa) + 0,1 × NLL do patch certo; cada passo tem um par `mesmo_codigo` inteiro + 2 tarefas; lr 1e-4 com decaimento; 800 passos; R1 a partir de Q1 (semente 1), R2 a partir de Q2 (semente 2).
+- **Seleção** só no dev contrafactual: acerto pareado (sob o pedido de A, o conserto de A vence o de B, e vice-versa); empate desfeito pelo MRR com K = 8. O passo 0 (= Q) concorre, então "não melhorou" é um resultado possível.
+- **Portão no dev, antes de abrir o teste**: `usa_pedido` com postos completos nos pares `mesmo_codigo` do dev ≥ 0,60 e IC 95 % (bootstrap de pares) > 0,5, para R1 **e** R2. Se falhar, o teste não é aberto.
+- **Teste** (gerado antes do treino, somente leitura): construções novas do E6, partição "teste" das famílias do E6, sementes **3 e 4** (300 tarefas cada; programas novos). Sistemas: fonte, freq_s1, freq_s2 (tabelas congeladas do E6), Q1, Q2, R1, R2, exaustiva (teto).
+- **Regra** (as duas sementes pareadas teste_s3/freq_s1/R1 e teste_s4/freq_s2/R2): (1) R − freq > 0 com IC 95 % por família acima de 0; (2) usa_pedido de R ≥ 0,60 com IC > 0,5 no teste; (3) inválidos R ≤ freq; (4) falsos "concluído" R ≤ freq. Se falhar, sem treino longo.
+
+### 15.1 Resultado do E7 (2026-11-30): portão do dev NÃO atingido — teste não aberto
+
+Treino: 800 passos por semente, ~6 930 s cada (2 threads, as duas sementes em paralelo). A perda contrastiva caiu de ~6,0 para ~3,2 e o MRR K=8 do dev subiu de 0,39–0,40 (passo 0 = Q) para ~0,50. Mesmo assim, o acerto pareado ficou entre 0,48 e 0,51 em todos os pontos avaliados. O checkpoint escolhido foi o do passo 700 nas duas sementes.
+
+Dev contrafactual (150 pares `mesmo_codigo`, postos completos sobre todos os candidatos enumerados; `e7-aval-v1/dev.json`; 9 498 s; RAM máxima de 1,3 GB):
+
+| sistema | usa_pedido [IC 95 %] | acerto pareado | MRR completo |
+|---|---|---|---|
+| freq_s1 | 0,500 [0,50; 0,50] | — | 0,151 |
+| freq_s2 | 0,500 [0,50; 0,50] | — | 0,170 |
+| Q1 | 0,525 [0,472; 0,577] | 0,493 | 0,116 |
+| Q2 | 0,512 [0,457; 0,565] | 0,497 | 0,108 |
+| **R1** | **0,488 [0,438; 0,540]** | 0,504 | 0,150 |
+| **R2** | **0,445 [0,387; 0,503]** | 0,507 | 0,136 |
+
+- **Portão**: exige ≥ 0,60 e IC > 0,5 para R1 e R2. R1 e R2 falham. Pela regra pré-registrada, teste_s3 e teste_s4 **não foram abertos**: nenhum sistema rodou neles e o protocolo não foi congelado.
+- **Leitura**: o treino contrastivo melhorou a ordenação dos candidatos em geral (MRR completo 0,11 → 0,14–0,15). Mas isso só leva o modelo ao nível da frequência no dev balanceado (0,15–0,17), sem passar dela. A ordem continua igual sob pedidos diferentes. O modelo aprendeu o que costuma ser um conserto plausível naquele código, não qual conserto o pedido pede.
+- **Decisão**: E7 negativo. Sem treino longo. A frequência continua como priorizador padrão. O orquestrador e os workers são infraestrutura, não inteligência.
+- **Hipóteses para um próximo passo, ainda não testadas** (cada uma exige pré-registro novo):
+  - com 6 M de parâmetros e 512 de contexto, o modelo talvez não consiga alinhar a frase do pedido com a saída esperada;
+  - o pedido pode precisar entrar de forma estruturada, como os exemplos de entrada e saída;
+  - o sinal discriminante está nas saídas esperadas, que um verificador já consulta por execução, e não no texto.
+- teste_s3 e teste_s4 continuam intocados. Como nunca foram vistos por nenhum sistema, podem servir de teste a um experimento futuro com pré-registro próprio.
