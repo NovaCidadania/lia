@@ -360,8 +360,8 @@ Decisão de arquitetura: contexto, orquestrador e workers como **runtime determi
 ### Peças (`lia_neural/agente_runtime.py`)
 - **Patch localizado pelo conteúdo** (`e5_programas.aplicar_patch_conteudo`): `- linha antiga` ⏎ `+ linha nova`; o runtime acha o texto exato (indentação ignorada e preservada) e recusa linha ausente, **ambígua** (mais de uma igual) e a linha 1. Conjunto `e5b-dados-s1` (hash `daeb4dd9…`) = mesmas tarefas de treino/dev_comp/dev_novo do `e5-dados-s1`, código sem numeração; cal e teste não foram convertidos nem abertos. 7 das 400 tarefas do dev_novo têm a linha-alvo duplicada: o formato não as expressa (contam contra o modelo).
 - **Workers** (funções puras, só os dados necessários, resultado com evidência): `w_contexto` (fonte, interface, visíveis; tipos inferidos dos exemplos), `w_enumerar` (todas as mudanças de um token no corpo, posição exata), `w_testar` (sandbox, visíveis), `w_verificar` (fronteira + ambiguidade). Nenhum vê os testes ocultos.
-- **Orquestrador com estado persistente**: um JSON por tarefa com critérios, o que foi lido, candidatos tentados, comandos (worker + hash da entrada + evidência), aprovações de transição, resultado e próximo passo; escrita atômica; tarefa concluída é retomada do arquivo. Transições fora de `contexto → enumerar → priorizar → testar → verificar → relatar` são recusadas e registradas.
-- **Sem conclusão prematura**: o runtime relata `so_visiveis` quando os visíveis passam mas falta evidência, e `verificada` só quando, além disso, (a) o patch não cria erro em 12 entradas de fronteira onde o original não dava erro, e (b) nenhum dos 20 primeiros candidatos do próprio sistema que também passa nos visíveis responde diferente nas entradas de fronteira. "Concluído" = `verificada`.
+- **Orquestrador com estado persistente**: um JSON por tarefa com critérios, o que foi lido, candidatos tentados, comandos (worker + hash da entrada + evidência), registros de transição de fase (chamados de "aprovações" no runtime v1 — eram **eventos internos do programa, não aprovações humanas**), resultado e próximo passo; escrita atômica. **Correção (auditoria de 2026-11-29):** no runtime v1 só a tarefa *concluída* era reaproveitada do arquivo; uma tarefa interrompida no meio era **descartada e refeita do início** — havia registro persistente, não retomada. Transições fora de `contexto → enumerar → priorizar → testar → verificar → relatar` são recusadas e registradas. (O runtime v2, §14, implementa e testa a retomada por fase.)
+- **Sem conclusão prematura**: o runtime relata `so_visiveis` quando os visíveis passam mas falta evidência, e `verificada` só quando, além disso, (a) o patch não cria erro em 12 entradas de fronteira onde o original não dava erro, e (b) nenhum dos 20 primeiros candidatos do próprio sistema que também passa nos visíveis responde diferente nas entradas de fronteira. "Concluído" = `verificada`. **Correção (auditoria):** como o conjunto (b) é a *ordem do próprio sistema*, o verificador do v1 **não era idêntico entre sistemas** (a exaustiva usava todos os candidatos; os demais, os 20 primeiros da própria ordem). E `verificada` é evidência parcial — 12 entradas de fronteira e um conjunto finito de rivais —, não prova de correção: a coluna de falsos "concluído" abaixo mede justamente o que escapa.
 - Uma chamada de modelo por tarefa, no máximo (geração em lote e/ou pontuação dos candidatos); nenhum debate entre modelos.
 
 ### Sistemas comparados no dev_novo (orçamento de 5 tentativas; a mesma verificação para todos)
@@ -393,8 +393,70 @@ dev_comp (só baselines): exaustiva_5 18,4 %, exaustiva 62,4 %, 3 e 7 falsos. Fo
 
 **Portão pré-registrado (sistema combinado): NÃO PASSA.** (1) 7,2 % < 17,7 % da exaustiva_5 nas duas sementes; (2) 82–88 % de patches inválidos (≥ 20 %); (3) falsos 2 ≤ 5 — único item atendido. Causa: o modelo não copia linhas do código que vê (inventa nomes do treino, `linha_ausente`), então os 4–5 patches gerados gastam o orçamento antes da enumeração.
 
-**Observação pós-hoc (não é o portão):** `Q:ordena` passa nos três critérios nas duas sementes (Q1 93 vs 64 resolvidas, McNemar exato pareado: 38 só-Q1 vs 9 só-exaustiva_5, p < 0,0001; Q2 33 vs 10, p = 0,0006). Para isolar o benefício da rede, um **controle sem rede** foi rodado depois: ordenar a enumeração pela taxa de acerto do tipo de mudança (classe do token antigo/novo, operador, delta numérico limitado, palavra-chave da linha; 212 chaves contadas em 7 294 tarefas do treino, 7 s de "treino", suavização (acertos+0,5)/(n+5), empate em ordem de fonte). Resultado: 30,4 %, igual ou melhor que a rede (freq vs Q1:ordena 50 vs 33, p = 0,078; vs Q2:ordena 47 vs 24, p = 0,009), 60× mais rápido e com metade da RAM. Ou seja, o ganho da ordenação pela rede é explicado por um prior de frequência de mutações; não há evidência de benefício específico do modelo. Ressalva: o controle foi desenhado depois de ver os resultados (no dev_novo, sem cal/teste); precisa ser repetido em avaliação nova antes de qualquer afirmação.
+**Observação pós-hoc (não é o portão; ver a correção do verificador acima — os pools de ambiguidade diferiam entre sistemas):** `Q:ordena` passa nos três critérios nas duas sementes (Q1 93 vs 64 resolvidas, McNemar exato pareado: 38 só-Q1 vs 9 só-exaustiva_5, p < 0,0001; Q2 33 vs 10, p = 0,0006). Para isolar o benefício da rede, um **controle sem rede** foi rodado depois: ordenar a enumeração pela taxa de acerto do tipo de mudança (classe do token antigo/novo, operador, delta numérico limitado, palavra-chave da linha; 212 chaves contadas em 7 294 tarefas do treino, 7 s de "treino", suavização (acertos+0,5)/(n+5), empate em ordem de fonte). Resultado: 30,4 %, igual ou melhor que a rede (freq vs Q1:ordena 50 vs 33, p = 0,078; vs Q2:ordena 47 vs 24, p = 0,009), 60× mais rápido e com metade da RAM. Ou seja, o ganho da ordenação pela rede é explicado por um prior de frequência de mutações; não há evidência de benefício específico do modelo. Ressalva: o controle foi desenhado depois de ver os resultados (no dev_novo, sem cal/teste); precisa ser repetido em avaliação nova antes de qualquer afirmação.
 
 Verificação além dos visíveis: em todos os sistemas os falsos "concluído" caíram de 12–13 (só visíveis) para 2–5 com fronteira + ambiguidade, ao custo de reter ~20 % dos acertos (ex.: exaustiva 282 → 256 resolvidas; 60 → 7 falsos).
 
 Decisão: sem treino longo, sem modelo maior, sem debate entre modelos. A busca determinística + verificação fica como ferramenta; o prior de frequência é o priorizador padrão candidato. Próximo passo sugerido: formato de patch que não exija copiar texto (o modelo escolhe entre candidatos enumerados — já é o `ordena` — ou aponta posição + operador), e dados em que a mudança correta não seja previsível só pelo tipo de mutação, para que um modelo tenha algo a acrescentar ao prior.
+
+## 14. E6: avaliação nova e pré-registrada — o prior neural acrescenta algo à frequência? (pré-registro, 2026-11-29 20:25, antes de abrir o teste)
+
+### Auditoria do E5 iteração 2 (conferida nos arquivos)
+- **Prior de frequência só no treino**: confirmado. As contagens usaram as 8 000 primeiras linhas de `e5b-dados-s1/treino.jsonl` (7 294 tarefas usadas, 212 tipos de mudança). O script pós-hoc ficou no scratchpad e se perdeu; o porte para `agente_runtime.ordem_frequencia` reproduz os 5 candidatos tentados das **400/400** tarefas do dev_novo gravadas no estado da rodada pós-hoc.
+- **Orçamento e candidatos**: iguais entre `exaustiva_5`, `Q:ordena` e `freq_treino` (mesma enumeração, 5 tentativas, mesma regra de validade). **O verificador NÃO era idêntico**: o conjunto de rivais da checagem de ambiguidade eram os 20 primeiros da ordem do próprio sistema (§13, corrigido).
+- **Seleção de checkpoint**: `melhor.pt.json` de Q1 e Q2 registram `particao_selecao: dev_novo` (passo 900 nos dois); cal/teste/cego não foram lidos.
+- **`verificada`**: baseada em 12 entradas de fronteira + rivais de um conjunto finito. É filtro, não prova.
+- **JSON do runtime v1**: registro persistente; retomada só de tarefa já concluída (uma interrompida recomeçava). **"Aprovações" do v1 = transições internas**, não aprovação humana.
+- Artefatos presentes: `e5b-aval/{baselines,Q1,Q2}.json`, `controle_freq.json`, estados por tarefa, checkpoints com hash. Ausente: o script original do controle (recuperado pela comparação acima).
+
+### Runtime v2 (`lia-agente-runtime/2`)
+- Retomada **real por fase**: cada fase grava o que produziu (ordem completa dos candidatos, resultado dos testes, verificação); interrompida, continua da fase seguinte sem chamar o priorizador/modelo de novo. Testado com interrupção após cada uma das 6 fases.
+- Estado corrompido (JSON truncado) ou divergente (versão, tarefa, sistema ou hash do que o runtime vê) é guardado à parte (`.corrompido-N` / `.divergente-N`) e a tarefa recomeça — com evento registrado.
+- `transicoes` (internas) separadas de `autorizacoes` (humanas). `aplicar_no_arquivo` só escreve com resultado `verificada` **e** autorização humana registrada para o hash exato do patch **e** o arquivo igual ao que o runtime leu; o runtime/modelo não podem se autorizar.
+- Pool de ambiguidade = **todos** os candidatos enumerados, igual para todos os sistemas.
+
+### Conjunto E6 (`e6-dados-v1`, `hash_conjunto e48af219…`, gerador `e6_contrafactual.py`, arquivos somente leitura)
+- Gramática do E5 **mais** ≥ 1 construção semântica nova em toda tarefa (dicionário de contagem, máximo/mínimo manual, compreensão de lista, fatia, bandeira booleana, atribuição em tupla): nenhuma família do E6 existe no treino do E5 (checado também por esqueleto e nomes).
+- dev e teste separados por família (hash com sal próprio); nomes só de conjuntos que o E5 não usou no treino nem no dev_novo, redivididos entre dev e teste.
+- Por semente (1 e 2): teste com 120 simples (8 % fora do escopo) + 45 pares `mesmo_codigo` + 45 pares `mesmo_pedido` = 300 tarefas; dev com 60 + 20 + 20 = 140. Teste_s1: 152 famílias; teste_s2: 150.
+- **mesmo_codigo**: mesmo código e mesmas entradas visíveis, esperados diferentes, consertos diferentes (o de um falha nos visíveis do outro). Métrica `usa_pedido` = fração das comparações em que o conserto certo fica mais bem colocado sob o próprio pedido do que sob o pedido do par (0,5 = ignora o pedido).
+- **mesmo_pedido**: o mesmo texto de pedido, códigos diferentes (defeitos em linhas diferentes com as mesmas saídas visíveis). Métrica: posto do conserto certo e pares com os dois resolvidos.
+
+### Protocolo congelado (`e6-protocolo-v1/PROTOCOLO.json`, sha256 `4806820c…`)
+Contém hashes de dados, de 11 arquivos de código (runtime, avaliação, gerador, sandbox, CLI…), dos checkpoints Q1 `4cbbc2dc…` / Q2 `df46b7e6…` e das tabelas de frequência (`freq_s1` `141963f2…`, 7 263 tarefas; `freq_s2` `7fad2ab7…`, 7 308; amostras de 8 000 do treino do E5 com sementes 1 e 2). `e6-avaliar` recusa rodar se qualquer hash divergir.
+- Sistemas, mesmo executor/orçamento/verificador: **A** `fonte` (5), **B** `freq_sK` (5), **C** `QK` ordena (5), **D** `exaustiva` (todas — teto com orçamento desigual, não é baseline).
+- Matriz: teste_s1 e teste_s2 × {fonte, freq_s1, freq_s2, Q1, Q2, exaustiva}. Sementes pareadas: (teste_s1, freq_s1, Q1) e (teste_s2, freq_s2, Q2).
+- **Regra de decisão**: novo treino do prior neural só se, nas DUAS sementes pareadas, (1) QK − freq_sK > 0 com IC 95 % por família (bootstrap de famílias) acima de 0; (2) QK − fonte idem; (3) patches inválidos QK ≤ freq_sK; (4) falsos "concluído" QK ≤ freq_sK. Senão: o prior neural não mostrou valor incremental.
+- Secundário (não decide): comparação só nas tarefas cuja entrada cabe no contexto de 512 tokens do modelo (nas demais o prior neural não pontua e fica a ordem do fonte — 4–8 % no dev).
+- Dev usado só para o encanamento (até 140 tarefas); nenhuma escolha de sistema, hiperparâmetro ou checkpoint foi feita no E6.
+
+### Resultado (teste aberto uma vez, após o congelamento; nenhum código mudou depois — `e6-avaliar` conferiu todos os hashes)
+Resolvidas estritas = `verificada` pelo runtime **e** aprovada pelo oráculo, sobre as solucionáveis (teste_s1: 288; teste_s2: 293). Conserto certo presente na enumeração: 257 e 266.
+
+| sistema | s1 resolvidas [Wilson 95] | s2 resolvidas | falsos "concluído" s1/s2 | inválidos | abstenções corretas s1/s2 | s/tarefa | RSS |
+|---|---|---|---|---|---|---|---|
+| A fonte (5) | 12,2 % [8,9–16,4] | 7,9 % [5,3–11,5] | 0 / 2 | 0 % | 11/12 · 6/7 | 0,1 | 249 MB |
+| B freq_s1 (5) | 19,4 % [15,3–24,4] | 17,4 % [13,5–22,2] | 0 / 0 | 0 % | 11/12 · 5/7 | 0,1–0,3 | 249 MB |
+| B freq_s2 (5) | 19,8 % | 16,7 % | 1 / 1 | 0 % | 10/12 · 5/7 | 0,1–0,3 | 249 MB |
+| C Q1 (5) | **21,9 %** [17,5–27,0] | 15,4 % [11,7–19,9] | 0 / 1 | 0 % | 11/12 · 6/7 | 7,7–7,9 | 745–884 MB |
+| C Q2 (5) | 21,2 % | **12,6 %** [9,3–16,9] | 0 / 0 | 0 % | 11/12 · 6/7 | 7,2–8,2 | 840–855 MB |
+| D exaustiva (~107 tent., orçamento desigual) | 69,4 % | 73,4 % | 2 / 4 | 0,01 % | 3/12 · 2/7 | 0,5–2,4 | 249 MB |
+
+Diferenças pareadas nas sementes pré-registradas (IC 95 % por bootstrap de famílias; 146 e 144 famílias):
+
+| semente | Q − freq | Q − fonte | freq − fonte |
+|---|---|---|---|
+| 1 (Q1, freq_s1) | +2,4 pp [−2,5; +7,6] (29 só-Q, 22 só-freq) | +9,7 pp [+5,8; +13,6] | +7,3 pp [+2,2; +12,5] |
+| 2 (Q2, freq_s2) | **−4,1 pp** [−8,5; +0,4] (15 só-Q, 27 só-freq) | +4,8 pp [+2,2; +7,6] | +8,9 pp [+4,3; +13,6] |
+
+Cruzado (todas as combinações): Q − freq vai de +1,4 a +2,4 pp no teste_s1 (todos os IC cruzam 0) e de −1,4 a −4,8 pp no teste_s2 (Q2 − freq_s1: IC [−9,1; −0,3]). As duas tabelas de frequência são intercambiáveis (diferença ≤ 0,7 pp). Secundário, só tarefas que cabem no contexto do modelo (277 e 280): Q − freq = +2,5 [−2,6; +7,6] e −3,6 [−8,1; +1,2] — o limite de contexto não explica o resultado.
+
+**Contrafactual.** `mesmo_codigo` (o pedido muda, o código não): `usa_pedido` = 0,44 (Q1) e 0,46 (Q2) no s1; 0,52 (Q1) e 0,49 (Q2) no s2 — **no nível do acaso (0,5)**. O modelo muda a ordem quando o pedido muda (só 2–3 de 45 pares com ordem idêntica), mas a mudança não coloca o conserto pedido mais acima. Pares com os dois resolvidos: 0–2 em todos os sistemas de orçamento 5 (a exaustiva: 21 e 29). `mesmo_pedido` (o código muda): posto mediano do conserto certo 25–26 (freq), 31–41 (Q), 45–47 (fonte); no top-5: freq 13/72 e 8/75, Q 15–17/72 e 9–11/75.
+
+Por construção nova (resolvidas fonte / freq / Q / exaustiva), nenhum padrão consistente a favor do modelo: p.ex. `fatia` s1 14/18/25/60 de 76, mas s2 7/20/11/60 de 79; `tupla` s1 14/26/24/75 de 106, s2 10/21/16/89 de 121.
+
+**Regra de decisão: NÃO atendida.** Critério (2) passa nas duas sementes (o prior neural é melhor que a ordem do fonte) e (3)–(4) também, mas (1) falha nas duas: o prior neural **não supera o prior de frequência** (s1 +2,4 pp com IC cruzando 0; s2 −4,1 pp). Conclusão: nesta tarefa, o prior neural não mostrou valor incremental sobre uma tabela de contagens de 212 tipos de mudança, custa ~70× mais tempo e ~3× mais RAM, e não usa o pedido para ordenar (contrafactual no acaso). A hipótese pós-hoc do E5-2 (freq > neural) foi **parcialmente** confirmada: freq ≥ neural, mas a vantagem de 4,7 pp do dev_novo não se repetiu com folga (empate em s1).
+
+**Limites do verificador** (medidos): falsos "concluído" ficaram em 0–2 com orçamento 5 e 2–4 na exaustiva, mas o custo é alto — na exaustiva, 275 tarefas passaram nos visíveis e só 210 foram `verificada` (59 retidas por ambiguidade). `verificada` usa 12 entradas de fronteira e rivais da própria enumeração; consertos fora da enumeração e defeitos que só aparecem fora dessas entradas não são vistos. Não é prova de correção.
+
+**Decisão.** Sem treino novo do prior neural, sem aumentar parâmetros. O prior de frequência fica como **baseline determinístico** do runtime (não é LLM). Para o modelo ter o que acrescentar, o sinal que falta é o uso do pedido: o próximo conjunto de treino precisaria de pares contrafactuais como os do E6 no treino (mesmo código, pedidos diferentes), e o critério de entrada passa a ser `usa_pedido` claramente acima de 0,5 no dev antes de qualquer comparação de resolvidas. Nada disto é evidência de proficiência em programação, nem autoriza os cinco repositórios.

@@ -94,7 +94,7 @@ def teste_runtime():
             st.passo("testar", "w", None, {}); ok = False
         except RuntimeError:
             ok = True
-        checar(ok and st.d["aprovacoes"][-1]["aprovado"] is False, "o runtime recusa transição não permitida (inicio → testar)")
+        checar(ok and st.d["transicoes"][-1]["permitida"] is False and st.d["autorizacoes"] == [], "o runtime recusa transição não permitida (inicio → testar) e a registra como transição, não como aprovação")
     finally:
         shutil.rmtree(d)
     ctx = {"fonte": "def f(a):\n    return a + 1\n", "nome": "f", "params": ["a"], "tipos": ["i"], "visivel": [[[0], "1"]]}

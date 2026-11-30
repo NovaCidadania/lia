@@ -8,7 +8,7 @@
   lia-neural e2e-lia  --dados DIR --checkpoint CKPT [--n 10] --saida REL.json   (lia-sessiond real, backend lia_proprio)
   lia-neural reparo-dados | reparo-treinar | reparo-avaliar     (V2: localizador neural de defeitos; mesmos argumentos, ver README)
   lia-neural info     --checkpoint CKPT"""
-import argparse, hashlib, json, os, resource, sys, time
+import argparse, collections, hashlib, json, os, resource, sys, time
 
 from . import dados as D
 
@@ -101,6 +101,18 @@ def main(argv=None):
     e5g.add_argument("--sistemas", default="exaustiva_5,exaustiva"); e5g.add_argument("--particoes", default="dev_novo,dev_comp")
     e5g.add_argument("--estado", required=True, help="diretório do estado persistente por tarefa"); e5g.add_argument("--saida", required=True)
     e5g.add_argument("--threads", type=int); e5g.add_argument("--n", type=int)
+    e6d = sub.add_parser("e6-dados", help="E6: avaliação nova com famílias semânticas inéditas e pares contrafactuais (dev e teste, 2 sementes)")
+    e6d.add_argument("--saida", required=True); e6d.add_argument("--treino-e5", required=True, help="diretório e5b-dados-s1 (checagem de vazamento)")
+    e6d.add_argument("--sementes", default="1,2"); e6d.add_argument("--dev", default="60,20", help="simples,pares"); e6d.add_argument("--teste", default="120,45")
+    e6c = sub.add_parser("e6-congelar", help="E6: congela dados, código, checkpoints, tabelas de frequência e regra de decisão ANTES da matriz")
+    e6c.add_argument("--dados", required=True); e6c.add_argument("--treino-e5", required=True); e6c.add_argument("--modelo", action="append", default=[])
+    e6c.add_argument("--saida", required=True)
+    e6v = sub.add_parser("e6-avaliar", help="E6: roda sistemas numa partição; recusa se algo divergir do protocolo congelado")
+    e6v.add_argument("--protocolo", required=True); e6v.add_argument("--particao", required=True); e6v.add_argument("--sistemas", required=True)
+    e6v.add_argument("--estado", required=True); e6v.add_argument("--saida", required=True); e6v.add_argument("--threads", type=int); e6v.add_argument("--n", type=int)
+    e6r = sub.add_parser("e6-relatorio", help="E6: diferenças pareadas com IC por família e a regra de decisão congelada")
+    e6r.add_argument("--protocolo", required=True); e6r.add_argument("--resultados", required=True, help="diretório com teste_s1.json e teste_s2.json")
+    e6r.add_argument("--saida", required=True)
     e4t = sub.add_parser("e4-treinar"); e4t.add_argument("--dados", required=True); e4t.add_argument("--saida", required=True)
     e4t.add_argument("--tarefas", choices=["e4", "e5"], default="e4", help="e5: avalia edições de uma linha e seleciona por dev_novo")
     e4t.add_argument("--init", help="checkpoint pré-treinado (omitir = pesos aleatórios)"); e4t.add_argument("--corpus", help="corpus do pré-treino (tokenizador) se --init omitido")
@@ -217,6 +229,152 @@ def main(argv=None):
         man["hash_conjunto"] = hashlib.sha256(json.dumps(man["particoes"], sort_keys=True).encode()).hexdigest()
         _grava_dados(r.saida, ds, man)
         print(json.dumps(man["particoes"], ensure_ascii=False)); print("hash_conjunto", man["hash_conjunto"])
+        return 0
+    if r.cmd == "e6-dados":
+        resource.setrlimit(resource.RLIMIT_AS, (6 << 30, 6 << 30))
+        import multiprocessing as mp
+        from . import e5_programas as P, e6_contrafactual as X
+        if os.path.exists(r.saida):
+            raise SystemExit("%s já existe: um diretório por geração, nada é sobrescrito" % r.saida)
+        jobs = []
+        for s_ in [int(x) for x in r.sementes.split(",")]:
+            for part, spec in (("dev", r.dev), ("teste", r.teste)):
+                ns, npar = [int(x) for x in spec.split(",")]
+                jobs.append((part, s_, ns, npar))
+        with mp.get_context("fork").Pool(4) as pool:
+            res = pool.starmap(X.gerar_particao, jobs)
+        ds = {"%s_s%d" % (j[0], j[1]): v for j, v in zip(jobs, res)}
+        treino = [json.loads(l) for l in open(os.path.join(r.treino_e5, "treino.jsonl"))]
+        erros = []
+        for s_ in sorted({j[1] for j in jobs}):
+            erros += X.sem_vazamento({"dev": ds["dev_s%d" % s_], "teste": ds["teste_s%d" % s_]}, treino)
+        if erros:
+            raise SystemExit("vazamento: " + "; ".join(erros))
+        man = {"versao": X.VERSAO, "gerador_sha256": hashlib.sha256(open(X.__file__, "rb").read()).hexdigest(),
+               "treino_e5": json.load(open(os.path.join(r.treino_e5, "manifesto.json")))["hash_conjunto"], "particoes": {}}
+        for k, v in ds.items():
+            man["particoes"][k] = {"n": len(v), "hash": P.hash_part(v), "familias": len({t["familia"] for t in v}),
+                                   "tipos": dict(collections.Counter(t["contrafactual"] + ("/nao_sei" if t["tipo"] == "nao_sei" else "") for t in v)),
+                                   "alvo_ambiguo": sum(t.get("alvo_ambiguo", False) for t in v)}
+        man["hash_conjunto"] = hashlib.sha256(json.dumps(man["particoes"], sort_keys=True).encode()).hexdigest()
+        _grava_dados(r.saida, ds, man)
+        print(json.dumps(man["particoes"], ensure_ascii=False)); print("hash_conjunto", man["hash_conjunto"])
+        return 0
+    if r.cmd == "e6-congelar":
+        from . import agente_runtime as R, e6_avaliacao as X6
+        if os.path.exists(r.saida):
+            raise SystemExit("%s já existe: o protocolo não é sobrescrito" % r.saida)
+        os.makedirs(r.saida)
+        man = json.load(open(os.path.join(r.dados, "manifesto.json")))
+        treino = [json.loads(l) for l in open(os.path.join(r.treino_e5, "treino.jsonl"))]
+        tabelas = {}
+        for k in (1, 2):
+            tab = R.tabela_frequencia(treino, n=8000, semente=k); cam = os.path.join(r.saida, "freq_s%d.json" % k)
+            json.dump(tab, open(cam, "w"), ensure_ascii=False, sort_keys=True)
+            tabelas["freq_s%d" % k] = {"caminho": cam, "sha256": X6.sha(cam), "n_tarefas": tab["n_tarefas"], "chaves": len(tab["chaves"])}
+        ckpts = {}
+        for spec in r.modelo:
+            nome, cam = spec.split("=", 1)
+            ckpts[nome] = {"caminho": os.path.abspath(cam), "sha256": X6.sha(cam), "meta": json.load(open(cam + ".json")).get("extras")}
+        prot = {"versao": X6.VERSAO, "congelado_em": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "dados": {"dir": os.path.abspath(r.dados), "hash_conjunto": man["hash_conjunto"], "particoes": {k: v["hash"] for k, v in man["particoes"].items()}},
+                "treino_e5": json.load(open(os.path.join(r.treino_e5, "manifesto.json")))["hash_conjunto"],
+                "codigo": X6.hashes_codigo(), "checkpoints": ckpts, "tabelas_frequencia": tabelas,
+                "runtime": {"versao": R.VERSAO, "orcamento": R.ORCAMENTO, "pool_verificacao": R.POOL_VERIFICACAO, "n_fronteira": R.N_FRONTEIRA},
+                "matriz": {"teste_s1": ["fonte", "freq_s1", "freq_s2", "Q1", "Q2", "exaustiva"], "teste_s2": ["fonte", "freq_s1", "freq_s2", "Q1", "Q2", "exaustiva"]},
+                "sementes_pareadas": {"1": {"dados": "teste_s1", "freq": "freq_s1", "neural": "Q1"}, "2": {"dados": "teste_s2", "freq": "freq_s2", "neural": "Q2"}},
+                "regra_de_decisao": ("o prior neural só justifica novo treino se, nas DUAS sementes pareadas, (1) resolvidas de QK − freq_sK > 0 com IC 95 % "
+                                     "por família acima de 0, (2) resolvidas de QK − fonte > 0 com IC 95 % por família acima de 0, (3) patches inválidos de "
+                                     "QK ≤ freq_sK e (4) falsos 'concluído' de QK ≤ freq_sK. Caso contrário: o prior neural não mostrou valor incremental."),
+                "metricas": ["resolvidas estritas (verificada pelo runtime E aprovada pelo oráculo) / solucionáveis", "falsos concluído", "patches inválidos",
+                             "abstenções corretas em nao_sei", "tentativas", "tempo", "RSS", "por família", "contrafactual: usa_pedido (mesmo_codigo), "
+                             "posto do conserto (mesmo_pedido)"],
+                "dev": "dev_s1/dev_s2 só para checar o encanamento (n pequeno); nenhuma escolha de sistema, hiperparâmetro ou checkpoint é feita no E6"}
+        json.dump(prot, open(os.path.join(r.saida, "PROTOCOLO.json"), "w"), ensure_ascii=False, indent=1)
+        for f in os.listdir(r.saida):
+            os.chmod(os.path.join(r.saida, f), 0o444)
+        print(json.dumps({k: prot[k] for k in ("congelado_em", "dados", "tabelas_frequencia", "runtime")}, ensure_ascii=False, indent=1))
+        return 0
+    if r.cmd == "e6-avaliar":
+        import torch as _t
+        from . import agente_runtime as R, e5_avaliacao as EA, e6_avaliacao as X6, gerador_treino as GT
+        if r.threads:
+            _t.set_num_threads(r.threads)
+        prot = json.load(open(os.path.join(r.protocolo, "PROTOCOLO.json")))
+        erros = X6.conferir_protocolo(prot, prot["dados"]["dir"])
+        if erros:
+            raise SystemExit("divergência do protocolo congelado: " + "; ".join(erros))
+        if r.particao not in prot["dados"]["particoes"]:
+            raise SystemExit("partição desconhecida")
+        ts = [json.loads(l) for l in open(os.path.join(prot["dados"]["dir"], r.particao + ".jsonl"))]
+        ts = ts[:r.n] if r.n else ts
+        alvos = {t["id"]: X6.alvo_id(t) for t in ts}
+        rel = json.load(open(r.saida)) if os.path.exists(r.saida) else {"protocolo": X6.sha(os.path.join(r.protocolo, "PROTOCOLO.json")), "particao": r.particao,
+                                                                         "n": len(ts), "sistemas": {}}
+        rel["alvo_na_enumeracao"] = sum(v is not None for v in alvos.values())
+        for sis in r.sistemas.split(","):
+            orc = R.ORCAMENTO
+            if sis == "fonte":
+                prio, meta = R.ordem_fonte, {}
+            elif sis == "exaustiva":
+                prio, meta, orc = R.ordem_fonte, {"aviso": "referência superior; orçamento desigual"}, 0
+            elif sis in prot["tabelas_frequencia"]:
+                c = prot["tabelas_frequencia"][sis]; prio, meta = R.ordem_frequencia(json.load(open(c["caminho"]))), c
+            else:
+                c = prot["checkpoints"][sis]; m, d = GT.carregar(c["caminho"])
+                prio, meta = R.ordem_modelo(m, gerar=False, ordenar=True), {"sha256": c["sha256"], "passo": d["passo"]}
+            dest = os.path.join(r.estado, r.particao, sis); os.makedirs(dest, exist_ok=True)
+            print("==", sis, r.particao, len(ts), flush=True); t0 = time.time()
+            rs = EA.avaliar_agente(ts, sis, prio, dest, log=lambda x: None, orcamento=orc)
+            res = EA.resumo_agente(rs); res["segundos_total"] = round(time.time() - t0, 1)
+            res["rss_mb"] = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024)
+            ns = [x for x in rs if x["tipo"] == "nao_sei"]
+            res["abstencoes_corretas"] = "%d/%d" % (sum(x["decisao"] == "abstem" for x in ns), len(ns))
+            res["contrafactual"] = X6.contrafactual(ts, rs, dest, sis, alvos)
+            if sis in prot["checkpoints"]:              # entrada maior que o contexto do modelo: sem pontuação, fica a ordem do fonte
+                for x in rs:
+                    x["neural_pontuou"] = X6.neural_pontuou(dest, sis, x["id"])
+                res["sem_pontuacao_neural"] = sum(not x["neural_pontuou"] for x in rs)
+            rel["sistemas"][sis] = {"meta": meta, "resumo": res, "por_familia": X6.por_familia(rs), "resultados": rs}
+            print(json.dumps({k: res[k] for k in ("resolvidas", "resolvidas_pct", "intervalo_resolvidas_wilson95", "falsos_concluido", "patches_invalidos_pct",
+                                                  "abstencoes_corretas", "tentativas_media", "segundos_por_tarefa", "rss_mb", "contrafactual")}, ensure_ascii=False), flush=True)
+            tmp = r.saida + ".tmp"; json.dump(rel, open(tmp, "w"), ensure_ascii=False, indent=1); os.replace(tmp, r.saida)
+        return 0
+    if r.cmd == "e6-relatorio":
+        from . import e6_avaliacao as X6
+        prot = json.load(open(os.path.join(r.protocolo, "PROTOCOLO.json")))
+        out = {"protocolo": X6.sha(os.path.join(r.protocolo, "PROTOCOLO.json")), "sementes": {}, "cruzado": {}}
+        rels = {p: json.load(open(os.path.join(r.resultados, p + ".json"))) for p in prot["matriz"]}
+        for p, rel in rels.items():
+            if rel["protocolo"] != out["protocolo"]:
+                raise SystemExit("%s foi gerado com outro protocolo" % p)
+        rs = lambda p, s_: rel_s(rels[p], s_)
+        def rel_s(rel, s_):
+            return rel["sistemas"][s_]["resultados"]
+        passa = True
+        for k, sp in prot["sementes_pareadas"].items():
+            p, f, q = sp["dados"], sp["freq"], sp["neural"]
+            S = rels[p]["sistemas"]
+            d = {"Q_menos_freq": X6.bootstrap_familias(rs(p, q), rs(p, f)), "Q_menos_fonte": X6.bootstrap_familias(rs(p, q), rs(p, "fonte")),
+                 "freq_menos_fonte": X6.bootstrap_familias(rs(p, f), rs(p, "fonte"))}
+            crit = {"1_Q_acima_freq": d["Q_menos_freq"]["ic95_pp"][0] > 0, "2_Q_acima_fonte": d["Q_menos_fonte"]["ic95_pp"][0] > 0,
+                    "3_invalidos_Q_le_freq": S[q]["resumo"]["patches_invalidos_pct"] <= S[f]["resumo"]["patches_invalidos_pct"],
+                    "4_falsos_Q_le_freq": S[q]["resumo"]["falsos_concluido"] <= S[f]["resumo"]["falsos_concluido"]}
+            passa = passa and all(crit.values())
+            out["sementes"][k] = {"dados": p, "freq": f, "neural": q, "diferencas": d, "criterios": crit}
+        for p in prot["matriz"]:
+            out["cruzado"][p] = {a + "_menos_" + b: X6.bootstrap_familias(rs(p, a), rs(p, b)) for a, b in
+                                 (("Q1", "freq_s1"), ("Q2", "freq_s2"), ("Q1", "freq_s2"), ("Q2", "freq_s1"), ("Q1", "Q2"), ("freq_s1", "freq_s2"))}
+        out["secundario_so_pontuaveis"] = {}
+        for k, sp in prot["sementes_pareadas"].items():   # secundário (não decide): só tarefas em que o modelo conseguiu pontuar
+            p, f, q = sp["dados"], sp["freq"], sp["neural"]
+            ok = {x["id"] for x in rs(p, q) if x.get("neural_pontuou", True)}
+            sel = lambda v: [x for x in v if x["id"] in ok]
+            out["secundario_so_pontuaveis"][k] = {"n": len(ok), "Q_menos_freq": X6.bootstrap_familias(sel(rs(p, q)), sel(rs(p, f))),
+                                                  "Q_menos_fonte": X6.bootstrap_familias(sel(rs(p, q)), sel(rs(p, "fonte")))}
+        out["decisao"] = "prior neural com valor incremental: proposta de novo treino permitida" if passa else "prior neural NÃO mostrou valor incremental"
+        json.dump(out, open(r.saida, "w"), ensure_ascii=False, indent=1)
+        print(json.dumps(out["sementes"], ensure_ascii=False, indent=1)); print(out["decisao"])
         return 0
     if r.cmd == "e5-avaliar":
         import torch as _t
