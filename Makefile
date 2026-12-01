@@ -389,6 +389,7 @@ teste-modelo-proprio:
 	modelo-proprio/.venv/bin/python testes/modelo_proprio/teste_e7.py
 	modelo-proprio/.venv/bin/python testes/modelo_proprio/teste_e8.py
 	modelo-proprio/.venv/bin/python testes/modelo_proprio/teste_e9.py
+	modelo-proprio/.venv/bin/python testes/modelo_proprio/teste_e10.py
 
 # Testes unitários do Agent Runtime v2 (plano, validação, verificador,
 # replanejador, relatório): código puro, sem daemon nem modelo.

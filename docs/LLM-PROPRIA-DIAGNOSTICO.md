@@ -525,3 +525,18 @@ Dev contrafactual (150 pares `mesmo_codigo`, postos completos sobre todos os can
   - As ablações sem texto e sem estado degradam.
   - Na composição reservada (dev_ood), Pk ≈ Kk (15–20 %), então a composição não generaliza.
 - O teste do E9 continua fechado. teste_s3 e teste_s4 do E7 continuam intocados.
+
+## 18. E10: restrições semânticas por cláusula compostas pelo runtime (pré-registro e resultados em `docs/avaliacao/E10.md`, 2026-11-30/12-01)
+
+- Resultado: **E10 não demonstrou ganho.** O portão no dev falhou nas duas sementes (critérios 1–4).
+  - Sucesso estrito no dev: P 53,0 / 52,2 %, abaixo dos templates T (69,6 / 69,8 %): P − T = −16,6 / −17,6 pp, IC < 0.
+  - P teve 5 / 8 concluídos indevidos no dev.
+  - No dev_ood, P ≈ palavras-chave e P < T.
+  - O teste do E10 não foi aberto, não houve treino longo e nada foi integrado.
+- Diagnóstico no dev, sem valor de teste:
+  - Gerador/oráculo e runtime não tiveram falhas.
+  - O verificador limita todos os sistemas: com a interpretação-ouro, o teto é 73,4 % (dev) e 71,5 % (dev_ood).
+  - Os erros do modelo estão na ligação de sítio e valor, não em papel/relação.
+  - As ablações sem pedido, sem estado e sem composição degradam.
+- Próxima hipótese registrada: verificação com entradas discriminantes (E11), avaliada primeiro com a interpretação-ouro fixa.
+- Os testes do E9 e do E10 continuam fechados.
