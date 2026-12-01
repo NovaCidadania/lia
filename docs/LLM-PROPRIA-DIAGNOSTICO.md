@@ -515,3 +515,13 @@ Dev contrafactual (150 pares `mesmo_codigo`, postos completos sobre todos os can
   - O ganho vem de localizar a linha pelos nomes citados, não de entender a operação: a exatidão da operação em combinações novas fica em 0,12–0,15 no teste.
   - Com a intenção-ouro, o conserto fica em 1º em 97–99 % das tarefas, então o gargalo é a interpretação.
 - teste_s1 e teste_s2 do E8 estão consumidos. teste_s3 e teste_s4 do E7 continuam intocados.
+
+## 17. E9: seleção de ações tipadas de edição com pré/pós-condições (pré-registro e resultados em `docs/avaliacao/E9.md`, 2026-11-30)
+
+- Resultado: **E9 não demonstrou ganho.** O portão no dev falhou nas duas sementes pelo critério 4: P1 e P2 têm um concluído indevido
+  cada, em tarefas contraditórias. O teste final não foi aberto, não houve treino longo, e o E9 não foi integrado.
+- Diagnóstico no dev, sem valor de teste:
+  - Pk supera regras/palavras-chave em +17–19 pp, com IC por família acima de 0.
+  - As ablações sem texto e sem estado degradam.
+  - Na composição reservada (dev_ood), Pk ≈ Kk (15–20 %), então a composição não generaliza.
+- O teste do E9 continua fechado. teste_s3 e teste_s4 do E7 continuam intocados.
