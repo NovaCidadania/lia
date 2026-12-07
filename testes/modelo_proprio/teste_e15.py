@@ -157,5 +157,10 @@ except AssertionError:
 src_cli = open(os.path.join(RAIZ, "modelo-proprio", "lia_neural", "e15_cli.py")).read()
 checar(src_cli.count("tarefas_teste.jsonl") == 1, "CLI só nomeia o arquivo de teste ao gravá-lo")
 
+from lia_neural import e15_modelo as _MO
+_a = {"id": "auto|x.c|10|==", "janela": [1, 30], "candidatos": [{"chave": "10:=="}, {"chave": "20:<"}]}
+_b = {"id": "auto|x.c|10|==", "janela": [5, 34], "candidatos": [{"chave": "10:=="}, {"chave": "40:>"}]}
+checar(_MO.chave_cache(_a) != _MO.chave_cache(_b), "cache da rede distingue tarefas auto-supervisionadas com mesmo id e janelas diferentes")
+
 print("\n%d/%d testes ok" % (total - falhas, total))
 sys.exit(1 if falhas else 0)

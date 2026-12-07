@@ -429,8 +429,7 @@ def cmd_treinar(a):
 
 def cmd_rl(a):
     from . import e15_modelo as MO
-    tr = ler(a.dados, "treino")
-    mundos = [A.Mundo(T.visao_runtime(t)) for t in tr]
+    mundos = [A.Mundo(T.visao_runtime(t)) for t in ler(a.dados, "treino")]  # só a visão do runtime fica em memória
     rede = None
     origem = "init"
     if a.ini:

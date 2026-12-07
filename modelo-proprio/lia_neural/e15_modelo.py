@@ -109,6 +109,11 @@ def feedback(tc, est, k):
     return f
 
 
+def chave_cache(tv):
+    """o id auto-supervisionado (arquivo|pos|novo) se repete com janelas diferentes: a chave inclui janela e candidatos"""
+    return (tv["id"], tuple(tv["janela"]), tuple(c["chave"] for c in tv["candidatos"]))
+
+
 def codificar(tc, est, chaves, variante):
     seqs, feats = [], []
     for k in chaves:
@@ -226,9 +231,10 @@ def treinar_imitacao(exemplos, val_fn, saida, semente, variante="completo", minu
         perda = 0.0
         for tv, ks, cor in lote_ex:
             mu = A.Mundo(tv)
-            tc = cache.get(tv["id"]) or TarefaCod(tv)
+            kc = chave_cache(tv)
+            tc = cache.get(kc) or TarefaCod(tv)
             if len(cache) < 6000:
-                cache[tv["id"]] = tc
+                cache[kc] = tc
             est = estado_de(mu, ks)
             lv = A.livres(mu, est)
             if cor not in lv:
@@ -261,24 +267,28 @@ def recompensa(tipo, est, hist_falhas_d):
 
 
 def treinar_rl(mundos_treino, val_fn, saida, semente, tipo, rede=None, minutos=15, grupo=4, tarefas_por_iter=8, lr=1e-4, ent=0.01,
-               avaliar_cada=40, log=print, origem="init"):
+               avaliar_cada=40, log=print, origem="init", aval_seg=300):
     """REINFORCE com linha de base de grupo. mundos_treino: Mundo(s) de tarefas de TREINO; a recompensa vem só do runtime (tabela visível
     de treino). tipo ∈ terminal | progresso | custo"""
     torch.manual_seed(semente); r = random.Random(semente)
     rede = rede or Rede()
     opt = torch.optim.AdamW(rede.parameters(), lr=lr)
+    params = [p_ for p_ in rede.parameters() if p_.requires_grad]
     t0 = time.time(); it = 0; melhor = (-1.0, None); curva = []; cache = {}
     meta = {"versao": "lia-e15-modelo/1", "variante": "completo", "modo": "rl", "recompensa": tipo, "origem": origem, "semente": semente}
     v0 = val_fn(Politica(rede.eval() or rede))
     melhor = (v0, 0); salvar(rede, saida, dict(meta, iteracao=0, validacao=v0))
     log(json.dumps({"iteracao": 0, "validacao": v0}))
+    t0 = t_aval = time.time()  # o orçamento conta só treino (a validação inicial fica fora); avalia a cada aval_seg e ao fim (§12.5–12.6)
     while time.time() - t0 < minutos * 60:
         rede.train()
-        perda, rs = 0.0, []
+        rs = []
+        for p_ in params:
+            p_.grad = torch.zeros_like(p_)
         for mu in r.sample(mundos_treino, min(tarefas_por_iter, len(mundos_treino))):
-            tc = cache.get(mu.t["id"]) or TarefaCod(mu.t)
+            tc = cache.get(chave_cache(mu.t)) or TarefaCod(mu.t)
             if len(cache) < 6000:
-                cache[mu.t["id"]] = tc
+                cache[chave_cache(mu.t)] = tc
             trajs = []
             for _ in range(grupo):
                 est = A.estado_inicial(mu); lps, ents, prog = [], [], 0.0
@@ -295,17 +305,32 @@ def treinar_rl(mundos_treino, val_fn, saida, semente, tipo, rede=None, minutos=1
                     if tipo == "progresso" and f < falhas_ant:
                         prog += (falhas_ant - f) / tc.n_vis; falhas_ant = f
                 R = float(est["decisao"] == "verificada") + 0.5 * prog if tipo == "progresso" else recompensa(tipo, est, tc.falhas_d)
-                trajs.append((R, lps, ents))
+                # gradientes do episódio extraídos já (o grafo é liberado aqui); combinados com a linha de base do grupo abaixo.
+                # Mesmo gradiente de −(R−média)·Σlog p − ent·média(H), com pico de memória de um só episódio.
+                g_lp = torch.autograd.grad(torch.stack(lps).sum(), params, retain_graph=True, allow_unused=True)
+                g_h = torch.autograd.grad(torch.stack(ents).mean(), params, allow_unused=True)
+                trajs.append((R, g_lp, g_h))
+                del lps, ents
             media = sum(x[0] for x in trajs) / grupo
-            for R, lps, ents in trajs:
-                perda = perda - (R - media) * torch.stack(lps).sum() - ent * torch.stack(ents).mean()
-                rs.append(R)
-        opt.zero_grad(); (perda / (grupo * tarefas_por_iter)).backward()
+            esc = 1.0 / (grupo * tarefas_por_iter)
+            with torch.no_grad():
+                for R, g_lp, g_h in trajs:
+                    for p_, a_, b_ in zip(params, g_lp, g_h):
+                        if a_ is not None:
+                            p_.grad.add_(a_, alpha=-(R - media) * esc)
+                        if b_ is not None:
+                            p_.grad.add_(b_, alpha=-ent * esc)
+                    rs.append(R)
+            del trajs
         nn.utils.clip_grad_norm_(rede.parameters(), 1.0); opt.step(); it += 1
         curva.append(sum(rs) / len(rs))
-        if it % avaliar_cada == 0:
+        fim = time.time() - t0 >= minutos * 60
+        if it % avaliar_cada == 0 or fim or time.time() - t_aval >= aval_seg:
+            ta = time.time()
             rede.eval(); v = val_fn(Politica(rede))
-            log(json.dumps({"iteracao": it, "recompensa_media": round(sum(curva[-avaliar_cada:]) / avaliar_cada, 4), "validacao": v,
+            t0 += time.time() - ta  # o relógio de treino pausa na validação, como na imitação (§12.6)
+            t_aval = time.time()
+            log(json.dumps({"iteracao": it, "recompensa_media": round(sum(curva[-avaliar_cada:]) / len(curva[-avaliar_cada:]), 4), "validacao": v,
                             "segundos": round(time.time() - t0)}))
             if v > melhor[0]:
                 melhor = (v, it); salvar(rede, saida, dict(meta, iteracao=it, validacao=v))
